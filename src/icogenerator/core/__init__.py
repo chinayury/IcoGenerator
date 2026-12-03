@@ -19,6 +19,8 @@ from .imaging import (
     MAX_SAFE_ZONE,
     MIN_PADDING,
     MIN_SAFE_ZONE,
+    MIN_TRIM_MARGIN,
+    MAX_TRIM_MARGIN,
     SVG_RASTER_SIZE,
     SUPPORTED_INPUT_FORMATS,
     analyze_source,
@@ -27,6 +29,7 @@ from .imaging import (
     rasterize_svg,
     resize_for_ico,
     sniff_signature,
+    trim_alpha_border,
 )
 from .icons import (
     BITMAP_FORMATS,
@@ -84,6 +87,8 @@ __all__ = [
     "MIN_SAFE_ZONE",
     "MIN_PADDING",
     "MAX_PADDING",
+    "MIN_TRIM_MARGIN",
+    "MAX_TRIM_MARGIN",
     "SVG_RASTER_SIZE",
     "analyze_source",
     "decode_image",
@@ -91,6 +96,7 @@ __all__ = [
     "rasterize_svg",
     "resize_for_ico",
     "sniff_signature",
+    "trim_alpha_border",
     "PRESET_SIZE_SETS",
     "ICO_SIZES",
     "BITMAP_FORMATS",

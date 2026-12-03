@@ -176,6 +176,9 @@ class UploadQueue:
             # 启动后先等一个间隔，避免与手动上传抢占
             if self._stop.wait(interval_seconds):
                 break
+            # 配置可能在休眠期间被禁用；即使调用方忘记 stop，也不再发起新一轮上传。
+            if not self.config.scheduler.enabled:
+                break
             try:
                 result = self.upload_pending()
                 LOGGER.info("定时上传轮次：%s", result["message"])

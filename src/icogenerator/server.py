@@ -36,8 +36,10 @@ from .core import (
     MASKABLE_SAFE_ZONE,
     MAX_PADDING,
     MAX_SAFE_ZONE,
+    MAX_TRIM_MARGIN,
     MIN_PADDING,
     MIN_SAFE_ZONE,
+    MIN_TRIM_MARGIN,
     PRESET_SIZE_SETS,
     SITE_ASSET_SETS,
     analyze_source,
@@ -627,11 +629,12 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         if fit_mode not in ("cover", "contain", "maskable", "stretch"):
             raise IcogenError(f"未知的 fit_mode：{fit_mode}")
         safe_zone, background, opaque_pad, padding, bitmap_format = self._parse_quality_params(payload)
+        trim, trim_margin = self._parse_trim_params(payload)
 
         combined = build_ico(
             image, sizes, fit_mode=fit_mode, safe_zone=safe_zone,
             background=background, opaque_pad=opaque_pad, padding=padding,
-            bitmap_format=bitmap_format,
+            bitmap_format=bitmap_format, trim=trim, trim_margin=trim_margin,
         )
         analysis = analyze_source(image, sizes)
         hints = quality_hints(image, sizes, combined)
@@ -718,6 +721,21 @@ class IcoGenHandler(BaseHTTPRequestHandler):
 
         return safe_zone, background, bool(payload.get("opaque_pad")), padding, bitmap_format
 
+    def _parse_trim_params(self, payload: Dict[str, Any]) -> Tuple[bool, float]:
+        """解析透明边框裁切选项；默认关闭并保持历史输出。"""
+        trim = bool(payload.get("trim"))
+        try:
+            trim_margin = float(payload.get("trim_margin") or MIN_TRIM_MARGIN)
+        except (TypeError, ValueError) as exc:
+            raise IcogenError(
+                f"trim_margin 必须是数字：{payload.get('trim_margin')}"
+            ) from exc
+        if not (MIN_TRIM_MARGIN <= trim_margin <= MAX_TRIM_MARGIN):
+            raise IcogenError(
+                f"trim_margin 必须在 {MIN_TRIM_MARGIN} 至 {MAX_TRIM_MARGIN} 之间：{trim_margin}"
+            )
+        return trim, trim_margin
+
     def _handle_update_config(self) -> None:
         """更新对象存储与调度配置。"""
         payload = self._read_json()
@@ -756,9 +774,12 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         self.config.validate()
         save_config(self.config)
 
-        # 配置变更后重启调度，使新间隔立即生效
+        # 配置变更后 reconcile 调度状态：启用时重启，禁用时立即停止，
+        # 避免界面显示已关闭但后台线程仍继续上传。
         if scheduler.enabled:
             self.queue.restart()
+        else:
+            self.queue.stop()
 
         self._send_json({
             "ok": True,
@@ -850,6 +871,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         if fit_mode not in ("cover", "contain", "maskable", "stretch"):
             raise IcogenError(f"未知的 fit_mode：{fit_mode}")
         safe_zone, background, opaque_pad, padding, _bmp = self._parse_quality_params(payload)
+        trim, trim_margin = self._parse_trim_params(payload)
 
         # 源图本身是 SVG 时把原始字节透传进物料包（favicon.svg，借鉴要点 C1）；
         # 调用方也可显式传入既有 manifest.json 文本，只合并 icons 条目（要点 A3）。
@@ -875,6 +897,8 @@ class IcoGenHandler(BaseHTTPRequestHandler):
             background=background,
             opaque_pad=opaque_pad,
             padding=padding,
+            trim=trim,
+            trim_margin=trim_margin,
             source_svg=source_svg,
             existing_manifest=existing_manifest,
             asset_set=asset_set,
@@ -912,12 +936,13 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         if fit_mode not in ("cover", "contain", "maskable", "stretch"):
             raise IcogenError(f"未知的 fit_mode：{fit_mode}")
         safe_zone, background, opaque_pad, padding, bitmap_format = self._parse_quality_params(payload)
+        trim, trim_margin = self._parse_trim_params(payload)
 
         try:
             bundle = build_ico_bundle(
                 image, sizes, fit_mode=fit_mode, safe_zone=safe_zone,
                 background=background, opaque_pad=opaque_pad, padding=padding,
-                bitmap_format=bitmap_format,
+                bitmap_format=bitmap_format, trim=trim, trim_margin=trim_margin,
             )
         except IcogenError:
             raise

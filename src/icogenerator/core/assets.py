@@ -38,6 +38,7 @@ from .errors import IcogenError
 from .imaging import (
     MASKABLE_SAFE_ZONE,
     MIN_PADDING,
+    MIN_TRIM_MARGIN,
     normalize_to_square,
     resize_for_ico,
 )
@@ -76,6 +77,8 @@ def png_bytes(
     background: Tuple[int, int, int] = (255, 255, 255),
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
 ) -> bytes:
     """生成指定尺寸的独立 PNG 字节（供站点物料包与 CLI --png-sizes 共用）。"""
     import io
@@ -83,6 +86,7 @@ def png_bytes(
     square = normalize_to_square(
         image, mode=fit_mode, background=background,
         safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
+        trim=trim, trim_margin=trim_margin,
     )
     buffer = io.BytesIO()
     resize_for_ico(square, size).save(buffer, format="PNG", optimize=True)
@@ -354,6 +358,8 @@ def build_site_assets(
     background: Tuple[int, int, int] = (255, 255, 255),
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
     source_svg: Optional[bytes] = None,
     existing_manifest: Optional[str] = None,
     asset_set: str = "full",
@@ -403,6 +409,7 @@ def build_site_assets(
     assets["favicon.ico"] = build_ico(
         image, ico_sizes, fit_mode=fit_mode, safe_zone=safe_zone,
         background=background, opaque_pad=opaque_pad, padding=padding,
+        trim=trim, trim_margin=trim_margin,
     )
 
     # 2) 独立 PNG 尺寸（部分场景仍需要单独文件引用）
@@ -410,13 +417,14 @@ def build_site_assets(
         assets[f"favicon-{size[0]}x{size[1]}.png"] = png_bytes(
             image, size, fit_mode, safe_zone=safe_zone,
             background=background, opaque_pad=opaque_pad, padding=padding,
+            trim=trim, trim_margin=trim_margin,
         )
 
     # 3) iOS 主屏
     assets["apple-touch-icon.png"] = png_bytes(
         image, (APPLE_TOUCH_SIZE, APPLE_TOUCH_SIZE), fit_mode,
         safe_zone=safe_zone, background=background, opaque_pad=opaque_pad,
-        padding=padding,
+        padding=padding, trim=trim, trim_margin=trim_margin,
     )
 
     # 4) Android / PWA
@@ -424,13 +432,14 @@ def build_site_assets(
         assets[f"android-chrome-{size[0]}x{size[1]}.png"] = png_bytes(
             image, size, fit_mode, safe_zone=safe_zone,
             background=background, opaque_pad=opaque_pad, padding=padding,
+            trim=trim, trim_margin=trim_margin,
         )
 
     # 5) maskable 变体：内容缩到中心安全区，系统裁切成任意形状都不丢关键信息
     if include_maskable:
         assets["android-chrome-512x512-maskable.png"] = png_bytes(
             image, (512, 512), "maskable", safe_zone=safe_zone,
-            background=background,
+            background=background, trim=trim, trim_margin=trim_margin,
         )
 
     # 6) Windows 磁贴（minimal 档跳过）
@@ -438,6 +447,7 @@ def build_site_assets(
         assets["mstile-150x150.png"] = png_bytes(
             image, (MSTILE_SIZE, MSTILE_SIZE), fit_mode, safe_zone=safe_zone,
             background=background, opaque_pad=opaque_pad, padding=padding,
+            trim=trim, trim_margin=trim_margin,
         )
 
     # 7) 矢量 favicon：源图本身是 SVG 时直接透传，现代浏览器优先用矢量渲染
@@ -489,6 +499,8 @@ def build_site_assets_zip(
     background: Tuple[int, int, int] = (255, 255, 255),
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
     source_svg: Optional[bytes] = None,
     existing_manifest: Optional[str] = None,
     asset_set: str = "full",
@@ -509,6 +521,8 @@ def build_site_assets_zip(
         background=background,
         opaque_pad=opaque_pad,
         padding=padding,
+        trim=trim,
+        trim_margin=trim_margin,
         source_svg=source_svg,
         existing_manifest=existing_manifest,
         asset_set=asset_set,

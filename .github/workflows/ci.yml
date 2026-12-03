@@ -98,7 +98,11 @@ jobs:
           from pathlib import Path
 
           from PIL import Image, ImageChops
-          from icogenerator.core.icons import build_ico_from_frames, read_ico_sizes
+          from icogenerator.config import AppConfig
+          from icogenerator.core.assets import build_site_assets
+          from icogenerator.core.icons import build_ico, build_ico_from_frames, read_ico_sizes
+          from icogenerator.core.imaging import trim_alpha_border
+          from icogenerator.queue import UploadQueue
           from icogenerator.storage import LocalStore
 
           result = subprocess.run(
@@ -111,6 +115,16 @@ jobs:
           )
           assert result.returncode == 1, result.stdout
           assert "非法尺寸" in result.stdout and "Traceback" not in result.stdout, result.stdout
+
+          trim_source = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+          trim_source.paste((20, 100, 200, 255), (16, 16, 48, 48))
+          assert trim_alpha_border(trim_source).size == (32, 32)
+          assert trim_alpha_border(trim_source, 0.1).size == (40, 40)
+          assert build_ico(trim_source, [(16, 16), (32, 32)]) == build_ico(trim_source, [(16, 16), (32, 32)], trim=False)
+          assert build_ico(trim_source, [(16, 16), (32, 32)], trim=True) != build_ico(trim_source, [(16, 16), (32, 32)])
+          site_default = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True)
+          site_trimmed = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True, trim=True)
+          assert site_default["apple-touch-icon.png"] != site_trimmed["apple-touch-icon.png"]
 
           frames = {}
           for size in (16, 32, 48):
@@ -134,6 +148,15 @@ jobs:
               with ThreadPoolExecutor(max_workers=8) as pool:
                   list(pool.map(save, range(80)))
               assert store.stats()["count"] == 80, store.stats()
+
+              config = AppConfig()
+              config.scheduler.enabled = False
+              queue = UploadQueue(store, config)
+              calls = []
+              queue.upload_pending = lambda: calls.append(True)
+              queue._stop.wait = lambda _timeout: False
+              queue._loop()
+              assert not calls, "disabled scheduler started an upload round"
           print("robustness regressions passed")
           PY
 

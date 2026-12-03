@@ -216,6 +216,8 @@ async function generate() {
       include_maskable: $('includeMaskable').checked,
       safe_zone: $('safeZone').value,
       padding: $('padding') ? (Number($('padding').value) || 0) : 0,
+      trim: $('trim') ? $('trim').checked : false,
+      trim_margin: $('trimMargin') ? (Number($('trimMargin').value) || 0) : 0,
       background: $('background').value,
       opaque_pad: $('padOpaque').checked,
       bitmap_format: $('bitmapFormat') ? $('bitmapFormat').value : 'bmp',

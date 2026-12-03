@@ -26,8 +26,10 @@ from .core import (
     MASKABLE_SAFE_ZONE,
     MAX_PADDING,
     MAX_SAFE_ZONE,
+    MAX_TRIM_MARGIN,
     MIN_PADDING,
     MIN_SAFE_ZONE,
+    MIN_TRIM_MARGIN,
     PRESET_SIZE_SETS,
     SITE_ASSET_SETS,
     SUPPORTED_INPUT_FORMATS,
@@ -165,6 +167,19 @@ def _parse_padding(text: str) -> float:
     return value
 
 
+def _parse_trim_margin(text: str) -> float:
+    """解析透明边框裁切后的额外留白比例。"""
+    try:
+        value = float(text)
+    except (TypeError, ValueError) as exc:
+        raise IcogenError(f"裁切留白比例必须是数字：{text}") from exc
+    if not (MIN_TRIM_MARGIN <= value <= MAX_TRIM_MARGIN):
+        raise IcogenError(
+            f"裁切留白比例必须在 {MIN_TRIM_MARGIN} 至 {MAX_TRIM_MARGIN} 之间：{text}"
+        )
+    return value
+
+
 def cmd_convert(args: argparse.Namespace) -> int:
     """命令行转换：支持单文件与目录批量。"""
     asset_base_path = normalize_asset_base_path(args.asset_base_path) if args.site_assets else ""
@@ -182,6 +197,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
     safe_zone = _parse_safe_zone(args.safe_zone)
     fit_mode = args.fit
     padding = _parse_padding(args.padding)
+    trim_margin = _parse_trim_margin(args.trim_margin)
 
     png_sizes = None
     if args.png_sizes:
@@ -254,6 +270,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 image, sizes, fit_mode=fit_mode, safe_zone=safe_zone,
                 background=background, opaque_pad=args.pad_opaque,
                 padding=padding, bitmap_format=args.bitmap_format,
+                trim=args.trim, trim_margin=trim_margin,
             )
             produced = read_ico_sizes(data)
 
@@ -288,6 +305,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                         image, (width, height), fit_mode,
                         safe_zone=safe_zone, background=background,
                         opaque_pad=args.pad_opaque, padding=padding,
+                        trim=args.trim, trim_margin=trim_margin,
                     )
                     png_record = store.save_bytes(
                         png_data,
@@ -318,6 +336,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     background=background,
                     opaque_pad=args.pad_opaque,
                     padding=padding,
+                    trim=args.trim,
+                    trim_margin=trim_margin,
                     source_svg=source_svg,
                     existing_manifest=merge_manifest_text,
                     asset_set=args.site_assets_set,
@@ -681,6 +701,10 @@ def build_parser() -> argparse.ArgumentParser:
                            help=f"maskable 模式安全区比例（{MIN_SAFE_ZONE}-{MAX_SAFE_ZONE}）")
     p_convert.add_argument("--padding", default=str(MIN_PADDING),
                            help=f"内容留白比例，0 即铺满（{MIN_PADDING}-{MAX_PADDING}，如 0.1）")
+    p_convert.add_argument("--trim", action="store_true",
+                           help="按 alpha 通道裁掉全透明边框（默认关闭）")
+    p_convert.add_argument("--trim-margin", default=str(MIN_TRIM_MARGIN),
+                           help=f"裁切后额外留白比例（{MIN_TRIM_MARGIN}-{MAX_TRIM_MARGIN}）")
     p_convert.add_argument("--background", default="#ffffff",
                            help="留白填充色，6 位十六进制，如 #ffffff")
     p_convert.add_argument("--pad-opaque", action="store_true",

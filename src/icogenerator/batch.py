@@ -22,7 +22,7 @@ from .storage import LocalStore
 from .core import png_bytes
 
 # 允许的图片输入扩展名（与 imaging.SUPPORTED_INPUT_FORMATS 保持一致来源）
-from .core.imaging import SUPPORTED_INPUT_FORMATS
+from .core.imaging import MAX_TRIM_MARGIN, MIN_TRIM_MARGIN, SUPPORTED_INPUT_FORMATS
 
 ProgressCallback = Callable[[str, Dict[str, object]], None]
 
@@ -52,6 +52,8 @@ class BatchOptions:
     background: Tuple[int, int, int] = (255, 255, 255)
     opaque_pad: bool = False
     padding: float = 0.0
+    trim: bool = False
+    trim_margin: float = MIN_TRIM_MARGIN
     bitmap_format: str = "bmp"
     frame: int = 0
     png_sizes: Optional[List[Tuple[int, int]]] = None
@@ -113,6 +115,10 @@ def convert_batch(
     # 参数前置校验：非法值在此处统一转为 IcogenError，交由失败隔离逻辑呈现
     if options.bitmap_format not in BITMAP_FORMATS:
         raise IcogenError(f"未知的 ICO 帧格式：{options.bitmap_format}")
+    if not (MIN_TRIM_MARGIN <= options.trim_margin <= MAX_TRIM_MARGIN):
+        raise IcogenError(
+            f"裁切留白比例必须在 {MIN_TRIM_MARGIN} 至 {MAX_TRIM_MARGIN} 之间：{options.trim_margin}"
+        )
     if options.asset_set not in SITE_ASSET_SETS:
         raise IcogenError(f"未知的站点物料包档位：{options.asset_set}")
     if options.frame < 0:
@@ -136,6 +142,7 @@ def convert_batch(
                 safe_zone=options.safe_zone, background=options.background,
                 opaque_pad=options.opaque_pad, padding=options.padding,
                 bitmap_format=options.bitmap_format,
+                trim=options.trim, trim_margin=options.trim_margin,
             )
             produced = read_ico_sizes(data)
             item.filename = f"{path.stem}.ico"
@@ -164,6 +171,7 @@ def convert_batch(
                         image, (width, height), options.fit_mode,
                         safe_zone=options.safe_zone, background=options.background,
                         opaque_pad=options.opaque_pad, padding=options.padding,
+                        trim=options.trim, trim_margin=options.trim_margin,
                     )
                     if options.dry_run:
                         item.extra.append(f"PNG {width}x{height} 预演 {len(png_data):,} 字节")
@@ -192,6 +200,8 @@ def convert_batch(
                     background=options.background,
                     opaque_pad=options.opaque_pad,
                     padding=options.padding,
+                    trim=options.trim,
+                    trim_margin=options.trim_margin,
                     source_svg=source_svg,
                     existing_manifest=options.merge_manifest_text,
                     asset_set=options.asset_set,

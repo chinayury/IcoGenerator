@@ -105,6 +105,33 @@ MAX_SAFE_ZONE = 1.0
 MIN_PADDING = 0.0
 MAX_PADDING = 0.6
 
+# 透明边框裁切后的额外留白比例，按裁切内容最长边计算。
+MIN_TRIM_MARGIN = 0.0
+MAX_TRIM_MARGIN = 0.5
+
+
+def trim_alpha_border(image: Image.Image, margin: float = MIN_TRIM_MARGIN) -> Image.Image:
+    """按 alpha 通道裁掉全透明边框；全透明图或无 alpha 图保持原样。"""
+    if not (MIN_TRIM_MARGIN <= margin <= MAX_TRIM_MARGIN):
+        raise ValueError(
+            f"裁切留白比例必须在 {MIN_TRIM_MARGIN} 至 {MAX_TRIM_MARGIN} 之间：{margin}"
+        )
+    rgba = image.convert("RGBA")
+    bbox = rgba.getchannel("A").getbbox()
+    if bbox is None:
+        return rgba
+    if margin > 0:
+        pad = int(math.ceil(max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * margin))
+        bbox = (
+            max(0, bbox[0] - pad),
+            max(0, bbox[1] - pad),
+            min(rgba.width, bbox[2] + pad),
+            min(rgba.height, bbox[3] + pad),
+        )
+    if bbox == (0, 0, rgba.width, rgba.height):
+        return rgba
+    return rgba.crop(bbox)
+
 
 def analyze_source(image: Image.Image, target_sizes: Sequence[Tuple[int, int]] | None = None) -> dict:
     """分析源图，给出面向用户的质量提示依据。
@@ -337,6 +364,8 @@ def normalize_to_square(
     safe_zone: float = MASKABLE_SAFE_ZONE,
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
 ) -> Image.Image:
     """把任意尺寸图像规范化为正方形 RGBA。
 
@@ -359,6 +388,8 @@ def normalize_to_square(
             ``contain``：内容缩至 ``(1 - padding)`` 比例居中，四周留出呼吸空间
             （借鉴 pwa-asset-generator，docs/06 要点 A1）。``maskable`` 已有
             ``safe_zone`` 表达同一诉求，``stretch`` 是兼容旧行为，两者均忽略此参数。
+        trim: 是否按 alpha 通道裁掉全透明边框，默认 ``False`` 保持历史输出。
+        trim_margin: 裁切后按内容最长边额外保留的透明留白比例（0 至 0.5）。
 
     Returns:
         正方形 RGBA 图像。
@@ -384,6 +415,9 @@ def normalize_to_square(
     except ValueError:
         # 极少数损坏的 P 模式图转换会失败，退回 RGB 再补全通道。
         rgba = image.convert("RGB").convert("RGBA")
+
+    if trim:
+        rgba = trim_alpha_border(rgba, trim_margin)
 
     if mode == "stretch":
         # 兼容旧版语义：强制拉伸成正方形（允许变形）。

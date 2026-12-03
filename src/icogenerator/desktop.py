@@ -43,8 +43,10 @@ from .core import (
     MASKABLE_SAFE_ZONE,
     MAX_PADDING,
     MAX_SAFE_ZONE,
+    MAX_TRIM_MARGIN,
     MIN_PADDING,
     MIN_SAFE_ZONE,
+    MIN_TRIM_MARGIN,
     PRESET_SIZE_SETS,
     SITE_ASSET_SETS,
     build_ico,
@@ -354,6 +356,17 @@ class IcoGeneratorApp:
         ttk.Combobox(param_row, textvariable=self.bitmap_format_var, state="readonly",
                      values=list(BITMAP_FORMATS), width=6).pack(side=tk.LEFT)
 
+        trim_row = ttk.Frame(card, style="TFrame")
+        trim_row.pack(fill=tk.X, pady=(8, 0))
+        self.trim_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(trim_row, text="裁掉全透明边框", variable=self.trim_var
+                        ).pack(side=tk.LEFT)
+        ttk.Label(trim_row, text="裁切留白比例：", style="Body.TLabel").pack(
+            side=tk.LEFT, padx=(12, 0))
+        self.trim_margin_var = tk.StringVar(value=f"{MIN_TRIM_MARGIN:.2f}")
+        ttk.Spinbox(trim_row, from_=MIN_TRIM_MARGIN, to=MAX_TRIM_MARGIN, increment=0.05,
+                    textvariable=self.trim_margin_var, width=6).pack(side=tk.LEFT)
+
         # 一站式站点物料包（调研要点 3：同类项目均只输出 ICO）
         self.site_assets_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -395,7 +408,14 @@ class IcoGeneratorApp:
         else:
             try:
                 from .core import build_ico
-                probe = build_ico(normalize_to_square(self.image or Image.new("RGBA", (512, 512), (56, 130, 246, 255))), selected)
+                trim, trim_margin = self._trim_params()
+                probe = build_ico(
+                    normalize_to_square(
+                        self.image or Image.new("RGBA", (512, 512), (56, 130, 246, 255)),
+                        trim=trim, trim_margin=trim_margin,
+                    ),
+                    selected,
+                )
                 size_bytes = len(probe)
             except Exception:  # noqa: BLE001 - 提示失败不应影响交互
                 self.size_hint_var.set("")
@@ -527,6 +547,18 @@ class IcoGeneratorApp:
 
         return safe_zone, background, bool(self.pad_opaque_var.get()), padding
 
+    def _trim_params(self) -> tuple[bool, float]:
+        """读取透明边框裁切选项。"""
+        try:
+            margin = float(self.trim_margin_var.get())
+        except (TypeError, ValueError) as exc:
+            raise IcogenError(f"裁切留白比例必须是数字：{self.trim_margin_var.get()}") from exc
+        if not (MIN_TRIM_MARGIN <= margin <= MAX_TRIM_MARGIN):
+            raise IcogenError(
+                f"裁切留白比例必须在 {MIN_TRIM_MARGIN} 至 {MAX_TRIM_MARGIN} 之间：{margin}"
+            )
+        return bool(self.trim_var.get()), margin
+
     # ---------------- 偏好持久化 ----------------
 
     def _restore_preferences(self) -> None:
@@ -559,6 +591,8 @@ class IcoGeneratorApp:
 
             self.site_assets_var.set(bool(ui.site_assets))
             self.padding_var.set(f"{float(ui.padding or 0.0):.2f}")
+            self.trim_var.set(bool(getattr(ui, "trim", False)))
+            self.trim_margin_var.set(f"{float(getattr(ui, 'trim_margin', 0.0) or 0.0):.2f}")
             self.bitmap_format_var.set(
                 ui.bitmap_format if ui.bitmap_format in BITMAP_FORMATS else "bmp"
             )
@@ -590,6 +624,13 @@ class IcoGeneratorApp:
             selected = self._selected_sizes()
             ui.fit_mode = self._current_fit_mode()
             ui.padding = self._parse_padding_pref()
+            ui.trim = bool(self.trim_var.get())
+            try:
+                ui.trim_margin = float(self.trim_margin_var.get())
+            except (TypeError, ValueError):
+                ui.trim_margin = 0.0
+            if not (MIN_TRIM_MARGIN <= ui.trim_margin <= MAX_TRIM_MARGIN):
+                ui.trim_margin = MIN_TRIM_MARGIN
             ui.bitmap_format = (
                 self.bitmap_format_var.get()
                 if self.bitmap_format_var.get() in BITMAP_FORMATS else "bmp"
@@ -688,6 +729,7 @@ class IcoGeneratorApp:
         """
         try:
             safe_zone, background, opaque_pad, padding = self._quality_params()
+            trim, trim_margin = self._trim_params()
         except IcogenError as exc:
             messagebox.showwarning("参数有误", str(exc), parent=self.root)
             return
@@ -699,6 +741,8 @@ class IcoGeneratorApp:
             background=background,
             opaque_pad=opaque_pad,
             padding=padding,
+            trim=trim,
+            trim_margin=trim_margin,
             bitmap_format=self.bitmap_format_var.get(),
             site_assets=bool(self.site_assets_var.get()),
             asset_set=self.site_asset_set_var.get(),
@@ -788,7 +832,8 @@ class IcoGeneratorApp:
             # 之前传 BytesIO 会抛 "'_io.BytesIO' object has no attribute 'mode'"，
             # 导致预览永远退化成「预览不可用」。
             preview = Image.open(io.BytesIO(make_png_preview(
-                self.image, max_edge=220, fit_mode="contain"
+                self.image, max_edge=220, fit_mode="contain",
+                trim=self.trim_var.get(), trim_margin=float(self.trim_margin_var.get() or 0),
             )))
             photo = ImageTk.PhotoImage(preview)
             self._photo_refs = [photo]
@@ -815,16 +860,17 @@ class IcoGeneratorApp:
         try:
             fit_mode = self._current_fit_mode()
             safe_zone, background, opaque_pad, padding = self._quality_params()
+            trim, trim_margin = self._trim_params()
             bitmap_format = self.bitmap_format_var.get()
             merged = build_ico(
                 self.image, sizes, fit_mode=fit_mode, safe_zone=safe_zone,
                 background=background, opaque_pad=opaque_pad, padding=padding,
-                bitmap_format=bitmap_format,
+                bitmap_format=bitmap_format, trim=trim, trim_margin=trim_margin,
             )
             bundle = build_ico_bundle(
                 self.image, sizes, fit_mode=fit_mode, safe_zone=safe_zone,
                 background=background, opaque_pad=opaque_pad, padding=padding,
-                bitmap_format=bitmap_format,
+                bitmap_format=bitmap_format, trim=trim, trim_margin=trim_margin,
             )
 
             record = self.store.save_bytes(
@@ -879,9 +925,11 @@ class IcoGeneratorApp:
 
             from .core.imaging import normalize_to_square
             safe_zone, background, opaque_pad, padding = self._quality_params()
+            trim, trim_margin = self._trim_params()
             square = normalize_to_square(
                 source, mode=self._current_fit_mode(), background=background,
                 safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
+                trim=trim, trim_margin=trim_margin,
             )
 
             for index in range(len(sizes)):
@@ -922,9 +970,11 @@ class IcoGeneratorApp:
 
         try:
             safe_zone, background, opaque_pad, padding = self._quality_params()
+            trim, trim_margin = self._trim_params()
             square = normalize_to_square(
                 self.image, mode=self._current_fit_mode(), background=background,
                 safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
+                trim=trim, trim_margin=trim_margin,
             )
         except IcogenError as exc:
             messagebox.showwarning("参数有误", str(exc), parent=self.root)
@@ -986,6 +1036,7 @@ class IcoGeneratorApp:
         try:
             sizes = self._selected_sizes() or None
             safe_zone, background, opaque_pad, padding = self._quality_params()
+            trim, trim_margin = self._trim_params()
             data = build_site_assets_zip(
                 self.image,
                 ico_sizes=sizes or [(16, 16), (32, 32), (48, 48)],
@@ -994,6 +1045,8 @@ class IcoGeneratorApp:
                 background=background,
                 opaque_pad=opaque_pad,
                 padding=padding,
+                trim=trim,
+                trim_margin=trim_margin,
                 asset_set=self.site_asset_set_var.get(),
             )
             Path(path).write_bytes(data)

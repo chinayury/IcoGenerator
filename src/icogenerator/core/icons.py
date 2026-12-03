@@ -22,6 +22,7 @@ from .errors import IcogenError, NoSizeSelectedError
 from .imaging import (
     MASKABLE_SAFE_ZONE,
     MIN_PADDING,
+    MIN_TRIM_MARGIN,
     normalize_to_square,
     resize_for_ico,
 )
@@ -139,6 +140,8 @@ def build_ico(
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
     bitmap_format: str = "bmp",
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
 ) -> bytes:
     """把单张图像编码为多尺寸 ICO。
 
@@ -173,6 +176,7 @@ def build_ico(
     square = normalize_to_square(
         image, mode=fit_mode, background=background,
         safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
+        trim=trim, trim_margin=trim_margin,
     )
 
     # 关键：基准图升采样到最大目标边长，避免 Pillow 静默丢弃大尺寸。
@@ -220,6 +224,8 @@ def build_ico_bundle(
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
     bitmap_format: str = "bmp",
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
 ) -> Dict[Tuple[int, int], bytes]:
     """为每个尺寸生成独立 ICO（旧版「下载全部」功能）。
 
@@ -232,6 +238,7 @@ def build_ico_bundle(
     square = normalize_to_square(
         image, mode=fit_mode, background=background,
         safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
+        trim=trim, trim_margin=trim_margin,
     )
 
     bundle: Dict[Tuple[int, int], bytes] = {}
@@ -337,6 +344,8 @@ def make_png_preview(
     background: Tuple[int, int, int] = (255, 255, 255),
     opaque_pad: bool = False,
     padding: float = MIN_PADDING,
+    trim: bool = False,
+    trim_margin: float = MIN_TRIM_MARGIN,
 ) -> bytes:
     """生成预览用 PNG。
 
@@ -347,6 +356,7 @@ def make_png_preview(
     square = normalize_to_square(
         image, mode=fit_mode, background=background,
         safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
+        trim=trim, trim_margin=trim_margin,
     )
     side = min(max_edge, square.width)
     preview = square.resize((side, side), Image.Resampling.LANCZOS)
