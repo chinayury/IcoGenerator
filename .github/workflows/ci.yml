@@ -106,6 +106,8 @@ jobs:
               stdout=subprocess.PIPE,
               stderr=subprocess.STDOUT,
               text=True,
+              encoding="utf-8",
+              errors="replace",
           )
           assert result.returncode == 1, result.stdout
           assert "非法尺寸" in result.stdout and "Traceback" not in result.stdout, result.stdout
