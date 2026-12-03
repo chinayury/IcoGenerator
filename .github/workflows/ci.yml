@@ -86,6 +86,55 @@ jobs:
           test "$status" = 403
           echo "web/API smoke test passed"
 
+      - name: Robustness regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import io
+          import subprocess
+          import tempfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          from PIL import Image, ImageChops
+          from icogenerator.core.icons import build_ico_from_frames, read_ico_sizes
+          from icogenerator.storage import LocalStore
+
+          result = subprocess.run(
+              ["icogen", "convert", "missing.png", "--dry-run", "-s", "16,bad"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          assert result.returncode == 1, result.stdout
+          assert "非法尺寸" in result.stdout and "Traceback" not in result.stdout, result.stdout
+
+          frames = {}
+          for size in (16, 32, 48):
+              image = Image.new("RGBA", (size, size))
+              for y in range(size):
+                  for x in range(size):
+                      image.putpixel((x, y), ((x * 17) % 256, (y * 19) % 256, (x + y) * 7 % 256, 255))
+              frames[(size, size)] = image
+          for bitmap_format in ("bmp", "png"):
+              data = build_ico_from_frames(frames, bitmap_format=bitmap_format)
+              assert read_ico_sizes(data) == [(16, 16), (32, 32), (48, 48)]
+              with Image.open(io.BytesIO(data)) as icon:
+                  for size in (16, 32, 48):
+                      decoded = icon.ico.getimage((size, size)).convert("RGBA")
+                      assert ImageChops.difference(decoded, frames[(size, size)]).getbbox() is None
+
+          with tempfile.TemporaryDirectory() as tmp:
+              store = LocalStore(Path(tmp))
+              def save(index):
+                  return store.save_bytes(f"icon-{index}".encode(), f"icon-{index}.ico")
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  list(pool.map(save, range(80)))
+              assert store.stats()["count"] == 80, store.stats()
+          print("robustness regressions passed")
+          PY
+
   build-dist:
     name: Build wheel and sdist
     runs-on: ubuntu-latest

@@ -14,6 +14,7 @@
 ## 核心特性
 
 - **一次生成多尺寸 ICO**，16/24/32/48/64/128/256 可任意组合
+- **精确尺寸源图合成**：`icogen compose` 将设计师分别优化的 16/32/48px PNG 原样打包，不缩放、不裁切、不补边
 - **非正方形图片不变形**：提供居中裁切（cover）、留边（contain）、PWA 安全区（maskable）、拉伸（stretch）四种策略；安全区比例与留边颜色均可调
 - **内容留白可调**：主体按比例缩放居中（如 90%），四周留出呼吸空间
 - **PNG 帧可选**：`--bitmap-format png` 同等画质压缩 ICO 体积（旧系统兼容时可保持默认 BMP 帧）
@@ -50,6 +51,7 @@ icogen convert logo.png --bitmap-format png                # PNG 帧压缩体积
 icogen convert ./images/ --recursive --png-sizes 16,32,256 # 批量 + 独立 PNG
 icogen convert logo.png --site-assets --site-assets-set minimal  # 精简物料包
 icogen convert logo.png -o D:\apps\myapp\app.ico           # 单文件指定输出路径
+icogen compose ./icon-sources -s 16,32,48 -o favicon.ico   # 精确尺寸 PNG 原样合成
 ```
 
 详细说明见 [部署教程](docs/02-环境部署教程.md)。

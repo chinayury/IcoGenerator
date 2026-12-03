@@ -5,6 +5,7 @@
     icogen desktop              启动桌面版 GUI
     icogen serve                启动本地后台服务 + 管理控制台
     icogen convert IN OUT       命令行批量转换（适合服务器 / 脚本）
+    icogen compose DIR          将精确尺寸 PNG 源图原样合成 ICO
     icogen info                 显示当前配置与输出目录
     icogen --version
 """
@@ -32,6 +33,7 @@ from .core import (
     SUPPORTED_INPUT_FORMATS,
     build_site_assets_zip,
     build_ico,
+    build_ico_from_frames,
     estimate_ico_cost,
     png_bytes,
     quality_hints,
@@ -109,12 +111,15 @@ def _parse_sizes(text: str) -> list[tuple[int, int]]:
         part = part.strip().lower().replace("×", "x")
         if not part:
             continue
-        if "x" in part:
-            left, _, right = part.partition("x")
-            sizes.append((int(left), int(right)))
-        else:
-            side = int(part)
-            sizes.append((side, side))
+        try:
+            if "x" in part:
+                left, _, right = part.partition("x")
+                sizes.append((int(left), int(right)))
+            else:
+                side = int(part)
+                sizes.append((side, side))
+        except ValueError as exc:
+            raise IcogenError(f"非法尺寸：{part}") from exc
     if not sizes:
         raise IcogenError("未指定任何尺寸")
     return sizes
@@ -214,7 +219,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
     failures = 0
     total_bytes = 0
-    frame = max(0, int(getattr(args, "frame", 0) or 0))
+    try:
+        frame = max(0, int(getattr(args, "frame", 0) or 0))
+    except (TypeError, ValueError) as exc:
+        raise IcogenError(f"--frame 必须是整数：{getattr(args, 'frame', 0)}") from exc
 
     if args.dry_run:
         _print("预演模式：只生成到内存并报告，不写盘。")
@@ -233,7 +241,11 @@ def cmd_convert(args: argparse.Namespace) -> int:
         if not merge_path.is_file():
             _print(f"错误：--merge-manifest 文件不存在 {merge_path}", err=True)
             return 1
-        merge_manifest_text = merge_path.read_text(encoding="utf-8")
+        try:
+            merge_manifest_text = merge_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            _print(f"错误：无法读取 --merge-manifest 文件 {merge_path}：{exc}", err=True)
+            return 1
 
     for path in files:
         try:
@@ -332,6 +344,89 @@ def cmd_convert(args: argparse.Namespace) -> int:
     _print(f"\n完成：成功 {len(files) - failures} / 共 {len(files)}，"
           f"输出目录 {output_root}")
     return 1 if failures == len(files) else 0
+
+
+def cmd_compose(args: argparse.Namespace) -> int:
+    """把目录中按尺寸手工优化的 PNG 原样合成为一个 ICO。"""
+    source = Path(args.input)
+    if not source.is_dir():
+        _print(f"错误：compose 输入必须是目录：{source}", err=True)
+        return 1
+
+    sizes = _parse_sizes(args.sizes)
+    try:
+        files = sorted(
+            path for path in source.iterdir()
+            if path.is_file() and path.suffix.lower() == ".png"
+        )
+    except OSError as exc:
+        _print(f"错误：无法读取源图目录 {source}：{exc}", err=True)
+        return 1
+    if not files:
+        _print(f"错误：{source} 下没有 PNG 源图", err=True)
+        return 1
+
+    frames = {}
+    origins = {}
+    try:
+        for path in files:
+            image = open_image_file(str(path))
+            if image.width != image.height:
+                raise IcogenError(f"精确尺寸源图必须为正方形：{path.name}（{image.width}x{image.height}）")
+            if image.size in frames:
+                raise IcogenError(
+                    f"重复尺寸 {image.width}x{image.height}：{origins[image.size]}、{path.name}"
+                )
+            frames[image.size] = image
+            origins[image.size] = path.name
+
+        missing = [size for size in sizes if size not in frames]
+        if missing:
+            raise IcogenError(
+                "缺少目标尺寸源图：" + "、".join(f"{w}x{h}" for w, h in missing),
+                hint="请按实际像素尺寸命名或提供对应 PNG，例如 16.png、32.png",
+            )
+        selected = {size: frames[size] for size in sizes}
+        data = build_ico_from_frames(selected, bitmap_format=args.bitmap_format)
+        produced = read_ico_sizes(data)
+    except IcogenError as exc:
+        _print(f"错误：{exc}", err=True)
+        return 1
+
+    size_text = ", ".join(f"{w}x{h}" for w, h in produced)
+    if args.dry_run:
+        _print(f"预演完成：{size_text}，{len(data):,} 字节（未写盘）")
+        return 0
+
+    config = load_config(args.config)
+    explicit_target = (
+        Path(args.output_dir)
+        if args.output_dir and str(args.output_dir).lower().endswith(".ico")
+        else None
+    )
+    output_root = resolve_output_dir(
+        config, None if explicit_target else args.output_dir
+    )
+    store = LocalStore(output_root)
+    try:
+        record = store.save_bytes(
+            data,
+            filename="favicon.ico",
+            source_name="compose",
+            fit_mode="exact",
+            sizes=[f"{w}x{h}" for w, h in produced],
+        )
+        if explicit_target:
+            explicit_target.parent.mkdir(parents=True, exist_ok=True)
+            explicit_target.write_bytes(data)
+    except (IcogenError, OSError) as exc:
+        _print(f"错误：保存合成 ICO 失败：{exc}", err=True)
+        return 1
+
+    _print(f"✓ 精确尺寸合成 -> {record.filename}（{size_text}，{record.size:,} 字节）")
+    if explicit_target:
+        _print(f"  ↳ 已保存到 {explicit_target}")
+    return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -617,6 +712,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_convert.add_argument("--dry-run", action="store_true",
                            help="预演：生成到内存并报告体积与警告，不写盘")
     p_convert.set_defaults(func=cmd_convert)
+
+    p_compose = sub.add_parser("compose", help="把精确尺寸 PNG 源图原样合成多尺寸 ICO")
+    p_compose.add_argument("input", help="包含 16.png、32.png 等精确尺寸 PNG 的目录")
+    p_compose.add_argument("-o", "--output-dir", default=None,
+                           help="输出目录，或以 .ico 结尾的完整输出路径")
+    p_compose.add_argument("-s", "--sizes", default="16,32,48",
+                           help="需要合成的尺寸列表，如 16,32,48")
+    p_compose.add_argument("--bitmap-format", choices=BITMAP_FORMATS, default="bmp",
+                           help="ICO 帧编码格式：bmp（默认）或 png")
+    p_compose.add_argument("--dry-run", action="store_true",
+                           help="预演：只在内存中合成并报告，不写盘")
+    p_compose.set_defaults(func=cmd_compose)
 
     sub.add_parser("info", help="显示当前配置").set_defaults(func=cmd_info)
 

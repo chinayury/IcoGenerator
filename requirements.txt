@@ -1,4 +1,4 @@
-# IcoGenerator v0.1.0 运行时依赖
+# IcoGenerator 运行时依赖
 #
 # 刻意保持最小：仅 Pillow 一个必需项。
 # 对象存储上传使用标准库实现 AWS SigV4，无需 boto3/requests，

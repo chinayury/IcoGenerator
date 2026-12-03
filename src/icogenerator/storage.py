@@ -18,10 +18,12 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -99,6 +101,15 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _synchronized(method):
+    """保护单个 LocalStore 实例内的元数据读改写事务。"""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 @dataclass
 class ArtifactRecord:
     """单个生成产物的元数据。"""
@@ -144,6 +155,7 @@ class LocalStore:
         self.bundles_dir = self.root / "bundles"
         self.meta_dir = self.root / ".icogen"
         self.index_path = self.meta_dir / "index.json"
+        self._lock = threading.RLock()
         self._ensure_dirs()
 
     def _ensure_dirs(self) -> None:
@@ -174,6 +186,7 @@ class LocalStore:
 
     # ---------------- 元数据 ----------------
 
+    @_synchronized
     def _read_index(self) -> List[ArtifactRecord]:
         if not self.index_path.exists():
             return []
@@ -196,6 +209,7 @@ class LocalStore:
                 pass
             return []
 
+    @_synchronized
     def _write_index(self, records: List[ArtifactRecord]) -> None:
         # 控制文件体积：保留最近 N 条
         trimmed = records[-MAX_METADATA_ENTRIES:]
@@ -204,6 +218,7 @@ class LocalStore:
 
     # ---------------- 写入 ----------------
 
+    @_synchronized
     def save_bytes(
         self,
         data: bytes,
@@ -263,6 +278,7 @@ class LocalStore:
         LOGGER.info("已保存制品 %s (%d 字节)", record.filename, record.size)
         return record
 
+    @_synchronized
     def save_bundle(
         self,
         data: bytes,
@@ -336,6 +352,7 @@ class LocalStore:
 
     # ---------------- 状态更新 ----------------
 
+    @_synchronized
     def update_status(
         self,
         artifact_id: str,
@@ -377,6 +394,7 @@ class LocalStore:
             "by_status": by_status,
         }
 
+    @_synchronized
     def prune(self, *, keep_last: int = 100, dry_run: bool = False) -> Dict[str, Any]:
         """清理历史产物：保留最近 ``keep_last`` 条，删除更旧的文件与元数据。
 
@@ -440,6 +458,7 @@ class LocalStore:
             "removed": removed,
         }
 
+    @_synchronized
     def delete_artifact(self, artifact_id: str) -> ArtifactRecord:
         """删除单个产物（文件 + 元数据条目；借鉴 duma520 历史删除能力）。
 

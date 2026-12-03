@@ -13,6 +13,7 @@ Pillow 10+ 会抛 ``KeyError: 'ICO'``（ICO 未注册进 ``SAVE_ALL``），
 from __future__ import annotations
 
 import io
+import struct
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 from PIL import Image
@@ -251,6 +252,80 @@ def build_ico_bundle(
             raise IcogenError(f"生成的 {size[0]}x{size[1]} ICO 未包含目标尺寸")
         bundle[size] = data
     return bundle
+
+
+def build_ico_from_frames(
+    frames: Dict[Tuple[int, int], Image.Image],
+    *,
+    bitmap_format: str = "bmp",
+) -> bytes:
+    """把一组已按目标尺寸手工调整的图片原样合成为一个 ICO。
+
+    与 ``build_ico`` 不同，这里不对任何帧缩放、裁切或补边；每个输入图片的
+    尺寸必须与字典键完全一致。适用于设计师分别优化 16/32/48px 像素画的场景。
+    """
+    if bitmap_format not in BITMAP_FORMATS:
+        raise IcogenError(f"未知的 ICO 帧格式：{bitmap_format}")
+    if not frames:
+        raise NoSizeSelectedError(
+            "请至少提供一个精确尺寸源图", hint="目录中需包含 16.png、32.png 等文件"
+        )
+
+    normalized: Dict[Tuple[int, int], Image.Image] = {}
+    for requested, image in frames.items():
+        size = _validate_sizes([requested])[0]
+        if image.size != size:
+            raise IcogenError(
+                f"源图尺寸与目标帧不一致：{image.width}x{image.height}，应为 {size[0]}x{size[1]}",
+                hint="精确尺寸合成不会自动缩放，请提供与文件名尺寸一致的图片",
+            )
+        normalized[size] = image.convert("RGBA")
+
+    entries: List[bytes] = []
+    payloads: List[bytes] = []
+    offset = 6 + 16 * len(normalized)
+    for size in sorted(normalized):
+        buffer = io.BytesIO()
+        try:
+            normalized[size].save(
+                buffer, format="ICO", sizes=[size], bitmap_format=bitmap_format
+            )
+        except Exception as exc:  # noqa: BLE001 - 统一转换为业务异常
+            raise IcogenError(f"编码 {size[0]}x{size[1]} 精确帧失败：{exc}") from exc
+
+        single = buffer.getvalue()
+        try:
+            reserved, image_type, count = struct.unpack_from("<HHH", single, 0)
+            entry = struct.unpack_from("<BBBBHHII", single, 6)
+        except struct.error as exc:
+            raise IcogenError("Pillow 返回的单帧 ICO 结构不完整") from exc
+        if reserved != 0 or image_type != 1 or count != 1:
+            raise IcogenError("Pillow 返回的单帧 ICO 结构无效")
+        width_byte, height_byte, colors, reserved_byte, planes, bit_count, byte_size, image_offset = entry
+        expected_byte = 0 if size[0] == 256 else size[0]
+        if width_byte != expected_byte or height_byte != expected_byte:
+            raise IcogenError("Pillow 返回的单帧 ICO 尺寸与请求不一致")
+        if image_offset + byte_size > len(single):
+            raise IcogenError("Pillow 返回的单帧 ICO 载荷越界")
+        payload = single[image_offset:image_offset + byte_size]
+        entries.append(struct.pack(
+            "<BBBBHHII", width_byte, height_byte, colors, reserved_byte,
+            planes, bit_count, len(payload), offset,
+        ))
+        payloads.append(payload)
+        offset += len(payload)
+
+    produced = struct.pack("<HHH", 0, 1, len(entries)) + b"".join(entries + payloads)
+    try:
+        actual = read_ico_sizes(produced)
+    except Exception as exc:  # noqa: BLE001
+        raise IcogenError("精确尺寸 ICO 合成结果无法解析") from exc
+    missing = [size for size in normalized if size not in actual]
+    if missing:
+        raise IcogenError(
+            "精确尺寸 ICO 缺少帧：" + "、".join(f"{w}x{h}" for w, h in missing)
+        )
+    return produced
 
 
 def make_png_preview(

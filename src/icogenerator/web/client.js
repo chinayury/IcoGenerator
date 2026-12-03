@@ -16,6 +16,8 @@ const MAX_PIXELS = 40e6; // 前端先挡一道，减少无效请求
 let selected = new Set([16, 32, 48, 256]);
 let currentFile = null;
 let currentImage = null;   // ImageBitmap / HTMLImageElement
+let currentObjectUrl = null;
+let fileSelectionVersion = 0;
 let mergedBlobUrl = null;
 let siteAssetsBlobUrl = null;
 let bundleBlobUrl = null;
@@ -138,6 +140,14 @@ function renderWarnings(data) {
 
 /* ---------- 选图 ---------- */
 async function handleFile(file) {
+  const version = ++fileSelectionVersion;
+  currentFile = null;
+  currentImage = null;
+  if (currentObjectUrl) {
+    URL.revokeObjectURL(currentObjectUrl);
+    currentObjectUrl = null;
+  }
+  updateGenButton();
   if (!file) return;
   setMsg('fileMsg', '');
 
@@ -153,12 +163,17 @@ async function handleFile(file) {
   const url = URL.createObjectURL(file);
   const img = new Image();
   img.onload = () => {
+    if (version !== fileSelectionVersion) {
+      URL.revokeObjectURL(url);
+      return;
+    }
     const edge = Math.max(img.naturalWidth, img.naturalHeight);
     if (edge > MAX_EDGE || img.naturalWidth * img.naturalHeight > MAX_PIXELS) {
       URL.revokeObjectURL(url);
       setMsg('fileMsg', '图片尺寸过大（' + img.naturalWidth + '×' + img.naturalHeight + '）', 'err');
       return;
     }
+    currentObjectUrl = url;
     currentFile = file;
     currentImage = img;
     setMsg('fileMsg', '已选择：' + file.name + '（' + img.naturalWidth + '×' + img.naturalHeight + '）', 'ok');
@@ -166,6 +181,7 @@ async function handleFile(file) {
   };
   img.onerror = () => {
     URL.revokeObjectURL(url);
+    if (version !== fileSelectionVersion) return;
     setMsg('fileMsg', '无法解码该图片，请更换文件', 'err');
   };
   img.src = url;

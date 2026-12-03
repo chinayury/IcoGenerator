@@ -428,6 +428,8 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         })
 
     def _handle_artifacts(self, query: Dict[str, Any]) -> None:
+        if not self._check_auth():
+            return
         limit = _safe_int(query.get("limit", ["100"])[0], 100)
         self._send_json({
             "ok": True,
@@ -674,7 +676,12 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         颜色与比例的非法值在这里就失败，而不是等生成完才发现问题
         （借鉴 altophp/favicon 的「生成前校验」，docs/09 要点 6.2）。
         """
-        safe_zone = float(payload.get("safe_zone") or MASKABLE_SAFE_ZONE)
+        try:
+            safe_zone = float(payload.get("safe_zone") or MASKABLE_SAFE_ZONE)
+        except (TypeError, ValueError) as exc:
+            raise IcogenError(
+                f"safe_zone 必须是数字：{payload.get('safe_zone')}"
+            ) from exc
         if not (MIN_SAFE_ZONE <= safe_zone <= MAX_SAFE_ZONE):
             raise IcogenError(
                 f"safe_zone 必须在 {MIN_SAFE_ZONE} 至 {MAX_SAFE_ZONE} 之间：{safe_zone}"
