@@ -17,10 +17,9 @@ let selected = new Set([16, 32, 48, 256]);
 let currentFile = null;
 let currentImage = null;   // ImageBitmap / HTMLImageElement
 let mergedBlobUrl = null;
-let bundleEntries = [];
 let siteAssetsBlobUrl = null;
 let bundleBlobUrl = null;
-let includeMaskable = true;
+let generating = false;
 
 /* ---------- 服务探测 ---------- */
 async function checkServer() {
@@ -57,6 +56,7 @@ function buildSizes() {
 
     const input = document.createElement('input');
     input.type = 'checkbox';
+    input.value = size;
     input.checked = selected.has(size);
     input.addEventListener('change', () => {
       if (input.checked) selected.add(size);
@@ -90,16 +90,18 @@ function buildPresets() {
     btn.textContent = PRESETS[key].label;
     btn.addEventListener('click', () => {
       selected = new Set(PRESETS[key].sizes);
-      buildSizes();
+      $('sizes').querySelectorAll('input').forEach((input) => {
+        input.checked = selected.has(Number(input.value));
+      });
       updateGenButton();
-      setMsg('genMsg', '已选择预设：' + PRESETS[key].label, 'ok');
+      if (!generating) setMsg('genMsg', '已选择预设：' + PRESETS[key].label, 'ok');
     });
     box.appendChild(btn);
   });
 }
 
 function updateGenButton() {
-  $('btnGen').disabled = !currentFile || selected.size === 0;
+  $('btnGen').disabled = generating || !currentFile || selected.size === 0;
 }
 
 /* 分级提示（docs/09 要点 5.1）：
@@ -181,28 +183,28 @@ function arrayBufferToBase64(buffer) {
 
 /* ---------- 生成 ---------- */
 async function generate() {
-  if (!currentFile || selected.size === 0) return;
+  if (generating || !currentFile || selected.size === 0) return;
 
-  const btn = $('btnGen');
-  btn.disabled = true;
-  setMsg('genMsg', '生成中…');
+  generating = true;
+  updateGenButton();
+  setMsg('genMsg', '生成中…', 'busy');
 
   try {
-    const buffer = await currentFile.arrayBuffer();
-    includeMaskable = $('includeMaskable').checked;
+    const file = currentFile;
+    const sourceImage = currentImage;
     const payload = {
-      image_base64: arrayBufferToBase64(buffer),
-      filename: currentFile.name,
+      filename: file.name,
       sizes: Array.from(selected).sort((a, b) => a - b),
       fit_mode: $('fit').value,
       output_name: 'favicon.ico',
-      include_maskable: includeMaskable,
+      include_maskable: $('includeMaskable').checked,
       safe_zone: $('safeZone').value,
       padding: $('padding') ? (Number($('padding').value) || 0) : 0,
       background: $('background').value,
       opaque_pad: $('padOpaque').checked,
       bitmap_format: $('bitmapFormat') ? $('bitmapFormat').value : 'bmp',
       asset_set: $('assetSet') ? $('assetSet').value : 'full',
+      image_base64: arrayBufferToBase64(await file.arrayBuffer()),
     };
 
     const resp = await fetch('/api/generate', {
@@ -215,17 +217,17 @@ async function generate() {
 
     if (mergedBlobUrl) URL.revokeObjectURL(mergedBlobUrl);
     mergedBlobUrl = URL.createObjectURL(base64ToBlob(data.ico_base64, 'image/x-icon'));
-    bundleEntries = [];
-
-    renderPreview(data.sizes, includeMaskable);
+    const sizes = data.sizes.map((size) => Array.isArray(size) ? size[0] : size);
+    renderPreview(sourceImage, sizes, payload.include_maskable);
     renderWarnings(data);
+    $('btnSaveBundle').onclick = () => downloadBundle(payload);
     refreshSiteAssetsButton(payload);
     $('resultCard').hidden = false;
     setMsg('genMsg', '生成成功：' + data.sizes.length + ' 个尺寸（' + data.size + ' 字节）', 'ok');
   } catch (e) {
     setMsg('genMsg', '生成失败：' + e.message, 'err');
   } finally {
-    btn.disabled = false;
+    generating = false;
     updateGenButton();
   }
 }
@@ -241,12 +243,12 @@ function base64ToBlob(b64, type) {
    预览区为了看得清会放大，用户看不到 16px 下的真实观感。
    这里对 <= 48 的尺寸额外给一块 1:1 画布，配 image-rendering: pixelated，
    回答「缩到这么小还能认出吗」。 */
-function renderActualTiles(sizes) {
+function renderActualTiles(sourceImage, sizes) {
   const box = $('actualTiles');
   if (!box) return;
   box.textContent = '';
   const small = sizes.filter((s) => s <= 48);
-  if (!small.length || !currentImage) return;
+  if (!small.length) return;
 
   const head = document.createElement('small');
   head.className = 'actual-head';
@@ -261,12 +263,12 @@ function renderActualTiles(sizes) {
     canvas.width = size;
     canvas.height = size;
     const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = true; // 与 Pillow LANCZOS 一致的缩小质量
+    ctx.imageSmoothingEnabled = true;
 
-    const w = currentImage.naturalWidth;
-    const h = currentImage.naturalHeight;
+    const w = sourceImage.naturalWidth;
+    const h = sourceImage.naturalHeight;
     const side = Math.min(w, h);
-    ctx.drawImage(currentImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, size, size);
+    ctx.drawImage(sourceImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, size, size);
 
     const label = document.createElement('small');
     label.textContent = size + '×' + size;
@@ -277,12 +279,10 @@ function renderActualTiles(sizes) {
   });
 }
 
-function renderPreview(sizes, showMaskable = false) {
+function renderPreview(sourceImage, sizes, showMaskable = false) {
   const box = $('preview');
   box.textContent = '';
-  if (!currentImage) return;
-
-  renderActualTiles(sizes);
+  renderActualTiles(sourceImage, sizes);
 
   const maxTile = 56;
   const items = showMaskable ? [...sizes, 'maskable'] : sizes;
@@ -297,10 +297,10 @@ function renderPreview(sizes, showMaskable = false) {
     canvas.height = px;
     const ctx = canvas.getContext('2d');
 
-    const w = currentImage.naturalWidth;
-    const h = currentImage.naturalHeight;
+    const w = sourceImage.naturalWidth;
+    const h = sourceImage.naturalHeight;
     const side = Math.min(w, h);
-    ctx.drawImage(currentImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, px, px);
+    ctx.drawImage(sourceImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, px, px);
 
     if (item === 'maskable') {
       ctx.strokeStyle = '#2563eb';
@@ -331,24 +331,14 @@ function triggerDownload(url, filename) {
 $('btnSaveIco').addEventListener('click', () => {
   if (mergedBlobUrl) {
     triggerDownload(mergedBlobUrl, 'favicon.ico');
-    setMsg('saveMsg', '已下载多尺寸 ICO', 'ok');
+    setMsg('saveMsg', '已开始下载多尺寸 ICO', 'ok');
   }
 });
 
-$('btnSaveBundle').addEventListener('click', async () => {
-  if (!currentFile || selected.size === 0) return;
-  setMsg('saveMsg', '正在打包全部尺寸…');
+async function downloadBundle(payload) {
+  $('exportButtons').disabled = true;
+  setMsg('saveMsg', '正在打包全部尺寸…', 'busy');
   try {
-    const buffer = await currentFile.arrayBuffer();
-    const payload = {
-      image_base64: arrayBufferToBase64(buffer),
-      filename: currentFile.name,
-      sizes: Array.from(selected).sort((a, b) => a - b),
-      fit_mode: $('fit').value,
-      safe_zone: Number($('safeZone') ? $('safeZone').value : 0.8) || 0.8,
-      padding: $('padding') ? (Number($('padding').value) || 0) : 0,
-      bitmap_format: $('bitmapFormat') ? $('bitmapFormat').value : 'bmp',
-    };
     const resp = await fetch('/api/bundle', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -363,11 +353,13 @@ $('btnSaveBundle').addEventListener('click', async () => {
     if (bundleBlobUrl) URL.revokeObjectURL(bundleBlobUrl);
     bundleBlobUrl = URL.createObjectURL(blob);
     triggerDownload(bundleBlobUrl, 'icons.zip');
-    setMsg('saveMsg', '已下载全部尺寸 ZIP（每个尺寸一个独立 ICO）', 'ok');
+    setMsg('saveMsg', '已开始下载全部尺寸 ZIP（每个尺寸一个独立 ICO）', 'ok');
   } catch (e) {
     setMsg('saveMsg', '导出失败：' + e.message, 'err');
+  } finally {
+    $('exportButtons').disabled = false;
   }
-});
+}
 
 function refreshSiteAssetsButton(payload) {
   const btn = $('btnSaveSiteAssets');
@@ -375,8 +367,8 @@ function refreshSiteAssetsButton(payload) {
   btn.disabled = !mergedBlobUrl;
   btn.onclick = async () => {
     if (!payload) return;
-    btn.disabled = true;
-    setMsg('saveMsg', '正在生成站点物料包…');
+    $('exportButtons').disabled = true;
+    setMsg('saveMsg', '正在生成站点物料包…', 'busy');
     try {
       const resp = await fetch('/api/site-assets', {
         method: 'POST',
@@ -396,11 +388,11 @@ function refreshSiteAssetsButton(payload) {
       if (siteAssetsBlobUrl) URL.revokeObjectURL(siteAssetsBlobUrl);
       siteAssetsBlobUrl = URL.createObjectURL(blob);
       triggerDownload(siteAssetsBlobUrl, 'site-assets.zip');
-      setMsg('saveMsg', '已下载站点物料包', 'ok');
+      setMsg('saveMsg', '已开始下载站点物料包', 'ok');
     } catch (e) {
       setMsg('saveMsg', '站点物料包失败：' + e.message, 'err');
     } finally {
-      btn.disabled = !mergedBlobUrl;
+      $('exportButtons').disabled = false;
     }
   };
 }
@@ -408,7 +400,10 @@ function refreshSiteAssetsButton(payload) {
 /* ---------- 事件绑定 ---------- */
 $('drop').addEventListener('click', () => $('file').click());
 $('drop').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' || e.key === ' ') $('file').click();
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    $('file').click();
+  }
 });
 $('file').addEventListener('change', (e) => handleFile(e.target.files[0]));
 

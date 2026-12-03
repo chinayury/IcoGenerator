@@ -93,7 +93,6 @@ body {
   color: rgba(244, 239, 228, .78);
   text-decoration: none;
   font-size: 13px;
-  transition: background .15s, color .15s;
 }
 .steps a:hover { background: rgba(244, 239, 228, .1); color: var(--rail-ink); }
 .steps a i {
@@ -215,7 +214,6 @@ input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary); 
   font-size: 14px;
   font-family: inherit;
   cursor: pointer;
-  transition: background .15s, border-color .15s;
 }
 
 .btn:hover:not(:disabled) { background: #faf6ec; border-color: #c2b28c; }
@@ -225,6 +223,12 @@ input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary); 
 .btn.danger { color: var(--danger); border-color: #f0cfc6; }
 .btn.danger:hover:not(:disabled) { background: #fbeeea; border-color: #e6b3a4; }
 .btn.small { padding: 5px 12px; font-size: 12px; }
+
+.btn:focus-visible, .steps a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+.btn:focus-visible { outline-color: var(--primary); }
 
 /* ---------------- 状态与表格 ---------------- */
 
@@ -253,6 +257,16 @@ tbody tr:hover { background: #faf6ec; }
 .tag.failed { background: #fbeeea; color: #8f2f22; }
 
 .empty { text-align: center; color: var(--muted); padding: 28px; }
+
+/* 只为状态切换添加过渡。系统减少动态时直接呈现最终状态。 */
+@media (prefers-reduced-motion: no-preference) {
+  .steps a, .badge { transition: background-color 150ms, color 150ms; }
+  .card { transition: opacity 180ms ease-out; }
+  .btn {
+    transition: background-color 150ms, border-color 150ms, transform 90ms ease-out;
+  }
+  button.btn:active:not(:disabled) { transform: scale(.98); }
+}
 
 /* ---------------- 窄屏：左栏折叠为顶栏 ---------------- */
 

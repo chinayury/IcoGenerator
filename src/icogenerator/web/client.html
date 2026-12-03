@@ -27,7 +27,7 @@
       <a href="#resultCard"><i>3</i><span>预览下载</span></a>
     </nav>
 
-    <p class="rail-note">纯本地处理：图片只在本机流转，不会上传到任何外部服务器。</p>
+    <p class="rail-note">生成和打包时，浏览器会把源图发送给提供本页的服务。使用本机服务可在本机处理图片。</p>
   </aside>
 
   <main class="stage">
@@ -35,12 +35,12 @@
     <!-- 第 1 步：源图导入 -->
     <section class="card" id="stepSource">
       <h2><span class="stepno">01</span><svg class="hicon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>导入源图</h2>
-      <div class="drop" id="drop" tabindex="0">
+      <div class="drop" id="drop" tabindex="0" role="button">
         <p><strong>把图片拖进这里</strong>，或点击浏览选择</p>
         <small>支持 JPG / PNG / GIF / BMP / WebP / TIFF</small>
-        <input type="file" id="file" accept="image/*" hidden>
       </div>
-      <p class="msg" id="fileMsg"></p>
+      <input type="file" id="file" accept="image/*" hidden>
+      <p class="msg" id="fileMsg" role="status"></p>
     </section>
 
     <!-- 第 2 步：输出规格 -->
@@ -95,7 +95,7 @@
       </label>
 
       <button class="btn primary block" id="btnGen" disabled>生成 ICO</button>
-      <p class="msg" id="genMsg"></p>
+      <p class="msg" id="genMsg" role="status"></p>
     </section>
 
     <!-- 第 3 步：预览与下载 -->
@@ -121,12 +121,12 @@
         </div>
       </details>
 
-      <div class="exports">
+      <fieldset class="exports" id="exportButtons" aria-label="下载文件">
         <button class="btn primary" id="btnSaveIco">下载多尺寸 ICO</button>
         <button class="btn" id="btnSaveBundle">下载全部尺寸 (ZIP)</button>
         <button class="btn" id="btnSaveSiteAssets">下载站点物料包 (ZIP)</button>
-      </div>
-      <p class="msg" id="saveMsg"></p>
+      </fieldset>
+      <p class="msg" id="saveMsg" role="status"></p>
     </section>
 
   </main>
