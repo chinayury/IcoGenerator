@@ -96,13 +96,17 @@ jobs:
           import tempfile
           from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
+          from unittest.mock import patch
 
           from PIL import Image, ImageChops
-          from icogenerator.config import AppConfig
+          from icogenerator.config import AppConfig, load_config, save_config
           from icogenerator.core.assets import build_site_assets
+          from icogenerator.core.errors import StorageConfigError
           from icogenerator.core.icons import build_ico, build_ico_from_frames, read_ico_sizes
           from icogenerator.core.imaging import trim_alpha_border
+          from icogenerator.core.quality import visibility_hints
           from icogenerator.queue import UploadQueue
+          from icogenerator.server import IcoGenHandler, IcoGenServer
           from icogenerator.storage import LocalStore
 
           result = subprocess.run(
@@ -125,6 +129,8 @@ jobs:
           site_default = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True)
           site_trimmed = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True, trim=True)
           assert site_default["apple-touch-icon.png"] != site_trimmed["apple-touch-icon.png"]
+          assert any(hint.code == "tab_invisible_transparent" for hint in visibility_hints(Image.new("RGBA", (32, 32), (0, 0, 0, 0))))
+          assert any(hint.code == "tab_low_contrast" for hint in visibility_hints(Image.new("RGBA", (32, 32), (255, 255, 255, 255))))
 
           frames = {}
           for size in (16, 32, 48):
@@ -157,6 +163,89 @@ jobs:
               queue._stop.wait = lambda _timeout: False
               queue._loop()
               assert not calls, "disabled scheduler started an upload round"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              config_path = root / "custom-config.json"
+              config = AppConfig(output_dir=str(root / "store"))
+              config.storage.enabled = True
+              config.storage.endpoint = "https://old.example"
+              config.storage.bucket = "old-bucket"
+              config.storage.access_key = "old-key"
+              config.storage.secret_key = "old-secret"
+              config.scheduler.enabled = True
+              save_config(config, config_path)
+              server = IcoGenServer(config, LocalStore(root / "store"), config_path)
+
+              def handler(payload):
+                  instance = IcoGenHandler.__new__(IcoGenHandler)
+                  instance.config = server.config
+                  instance.queue = server.queue
+                  instance.config_path = server.config_path
+                  instance.config_lock = server._config_lock
+                  instance._read_json = lambda: payload
+                  instance.responses = []
+                  instance._send_json = instance.responses.append
+                  return instance
+
+              rejected = handler({
+                  "endpoint": "https://new.example",
+                  "bucket": "",
+              })
+              try:
+                  rejected._handle_update_config()
+              except StorageConfigError:
+                  pass
+              else:
+                  raise AssertionError("invalid config update was accepted")
+              assert server.config.storage.endpoint == "https://old.example"
+              assert server.config.storage.bucket == "old-bucket"
+              assert load_config(config_path).storage.endpoint == "https://old.example"
+
+              with patch("icogenerator.server.save_config", side_effect=OSError("disk full")):
+                  try:
+                      handler({"endpoint": "https://new.example"})._handle_update_config()
+                  except OSError:
+                      pass
+                  else:
+                      raise AssertionError("save failure was not propagated")
+              assert server.config.storage.endpoint == "https://old.example"
+
+              accepted = handler({
+                  "endpoint": "https://new.example",
+                  "bucket": "new-bucket",
+                  "scheduler_enabled": False,
+              })
+              accepted._handle_update_config()
+              assert accepted.responses[-1]["ok"] is True
+              assert server.config.storage.endpoint == "https://new.example"
+              assert load_config(config_path).storage.bucket == "new-bucket"
+              assert server.queue.status()["running"] is False
+
+              handler({"scheduler_enabled": True})._handle_update_config()
+              assert server.queue.status()["running"] is True
+              with patch("icogenerator.server.save_config", side_effect=OSError("disk full")):
+                  try:
+                      handler({"action": "stop"})._handle_scheduler()
+                  except OSError:
+                      pass
+                  else:
+                      raise AssertionError("scheduler save failure was not propagated")
+              assert server.config.scheduler.enabled is True
+              assert server.queue.status()["running"] is True
+              server.queue.stop()
+
+              def update_disjoint(index):
+                  if index == 0:
+                      handler({"region": "us-east-1"})._handle_update_config()
+                  else:
+                      handler({"interval_minutes": 45})._handle_update_config()
+
+              with ThreadPoolExecutor(max_workers=2) as pool:
+                  list(pool.map(update_disjoint, range(2)))
+              assert server.config.storage.region == "us-east-1"
+              assert server.config.scheduler.interval_minutes == 45
+              assert server.config_path == config_path.resolve()
           print("robustness regressions passed")
           PY
 

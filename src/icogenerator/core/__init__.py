@@ -69,6 +69,7 @@ from .quality import (
     hints_to_dicts,
     quality_hints,
     source_hints,
+    visibility_hints,
     worst_level,
 )
 
@@ -126,6 +127,7 @@ __all__ = [
     "LEVEL_INFO",
     "QualityHint",
     "source_hints",
+    "visibility_hints",
     "cost_hints",
     "quality_hints",
     "hints_to_dicts",

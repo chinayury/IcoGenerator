@@ -22,6 +22,7 @@ import secrets
 import threading
 import time
 import zipfile
+from copy import deepcopy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,7 +30,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__ as VERSION
-from .config import AppConfig, save_config
+from .config import AppConfig, default_config_path, save_config
 from .core import (
     BITMAP_FORMATS,
     ICO_SIZES,
@@ -737,49 +738,57 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         return trim, trim_margin
 
     def _handle_update_config(self) -> None:
-        """更新对象存储与调度配置。"""
+        """事务式更新对象存储与调度配置。"""
         payload = self._read_json()
 
-        storage = self.config.storage
+        with self.config_lock:
+            candidate = deepcopy(self.config)
+            storage = candidate.storage
 
-        for key in ("endpoint", "region", "bucket", "prefix"):
-            if key in payload:
-                setattr(storage, key, str(payload[key]).strip())
-        for key in ("path_style", "use_ssl"):
-            if key in payload:
-                setattr(storage, key, bool(payload[key]))
-        if "timeout" in payload:
-            storage.timeout = _safe_int(payload["timeout"], storage.timeout, low=1, high=300)
+            for key in ("endpoint", "region", "bucket", "prefix"):
+                if key in payload:
+                    setattr(storage, key, str(payload[key]).strip())
+            for key in ("path_style", "use_ssl"):
+                if key in payload:
+                    setattr(storage, key, bool(payload[key]))
+            if "timeout" in payload:
+                storage.timeout = _safe_int(payload["timeout"], storage.timeout, low=1, high=300)
 
-        # 凭据特殊处理：空字符串表示「保持原值」，避免前端因脱敏回写而清空密钥
-        if "access_key" in payload and str(payload["access_key"]).strip():
-            storage.access_key = str(payload["access_key"]).strip()
-        if "secret_key" in payload and str(payload["secret_key"]).strip():
-            storage.secret_key = str(payload["secret_key"]).strip()
+            # 凭据特殊处理：空字符串表示「保持原值」，避免前端因脱敏回写而清空密钥
+            if "access_key" in payload and str(payload["access_key"]).strip():
+                storage.access_key = str(payload["access_key"]).strip()
+            if "secret_key" in payload and str(payload["secret_key"]).strip():
+                storage.secret_key = str(payload["secret_key"]).strip()
 
-        if "enabled" in payload:
-            storage.enabled = bool(payload["enabled"])
+            if "enabled" in payload:
+                storage.enabled = bool(payload["enabled"])
 
-        scheduler = self.config.scheduler
-        if "scheduler_enabled" in payload:
-            scheduler.enabled = bool(payload["scheduler_enabled"])
-        for key, attr, low, high in (
-            ("interval_minutes", "interval_minutes", 1, 1440),
-            ("batch_size", "batch_size", 1, 1000),
-            ("max_retries", "max_retries", 0, 10),
-        ):
-            if key in payload:
-                setattr(scheduler, attr, _safe_int(payload[key], getattr(scheduler, attr), low, high))
+            scheduler = candidate.scheduler
+            if "scheduler_enabled" in payload:
+                scheduler.enabled = bool(payload["scheduler_enabled"])
+            for key, attr, low, high in (
+                ("interval_minutes", "interval_minutes", 1, 1440),
+                ("batch_size", "batch_size", 1, 1000),
+                ("max_retries", "max_retries", 0, 10),
+            ):
+                if key in payload:
+                    setattr(scheduler, attr, _safe_int(payload[key], getattr(scheduler, attr), low, high))
 
-        self.config.validate()
-        save_config(self.config)
+            candidate.validate()
+            save_config(candidate, self.config_path)
 
-        # 配置变更后 reconcile 调度状态：启用时重启，禁用时立即停止，
-        # 避免界面显示已关闭但后台线程仍继续上传。
-        if scheduler.enabled:
-            self.queue.restart()
-        else:
-            self.queue.stop()
+            # UploadQueue 持有 AppConfig 引用，因此只替换嵌套配置，不替换根对象。
+            self.config.storage = candidate.storage
+            self.config.scheduler = candidate.scheduler
+            storage = self.config.storage
+            scheduler = self.config.scheduler
+
+            # 配置变更后 reconcile 调度状态：启用时重启，禁用时立即停止，
+            # 避免界面显示已关闭但后台线程仍继续上传。
+            if scheduler.enabled:
+                self.queue.restart()
+            else:
+                self.queue.stop()
 
         self._send_json({
             "ok": True,
@@ -813,27 +822,38 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         self._send_json(result)
 
     def _handle_scheduler(self) -> None:
-        """启动/停止定时上传。"""
+        """事务式启动/停止定时上传。"""
         payload = self._read_json()
         action = str(payload.get("action") or "status").lower()
 
-        if action == "start":
-            self.config.scheduler.enabled = True
-            started = self.queue.start()
-            message = "定时上传已启动" if started else "定时上传已在运行"
-        elif action == "stop":
-            self.config.scheduler.enabled = False
-            self.queue.stop()
-            message = "定时上传已停止"
-        else:
-            message = "当前状态"
+        with self.config_lock:
+            candidate = deepcopy(self.config)
+            if action == "start":
+                candidate.scheduler.enabled = True
+            elif action == "stop":
+                candidate.scheduler.enabled = False
 
-        save_config(self.config)
+            candidate.validate()
+            save_config(candidate, self.config_path)
+            self.config.scheduler = candidate.scheduler
+
+            if action == "start":
+                started = self.queue.start()
+                message = "定时上传已启动" if started else "定时上传已在运行"
+            elif action == "stop":
+                self.queue.stop()
+                message = "定时上传已停止"
+            else:
+                message = "当前状态"
+
+            enabled = self.config.scheduler.enabled
+            queue_status = self.queue.status()
+
         self._send_json({
             "ok": True,
             "message": message,
-            "enabled": self.config.scheduler.enabled,
-            "queue": self.queue.status(),
+            "enabled": enabled,
+            "queue": queue_status,
         })
 
     def _handle_test_storage(self) -> None:
@@ -972,9 +992,19 @@ def _safe_int(value: Any, default: int, low: int = 1, high: int = 100000) -> int
 class IcoGenServer:
     """服务封装：负责启动、关闭与令牌管理。"""
 
-    def __init__(self, config: AppConfig, store: LocalStore):
+    def __init__(
+        self,
+        config: AppConfig,
+        store: LocalStore,
+        config_path: Optional[Path] = None,
+    ):
         self.config = config
         self.store = store
+        self.config_path = (
+            Path(config_path).expanduser().resolve()
+            if config_path else default_config_path()
+        )
+        self._config_lock = threading.RLock()
         self.queue = UploadQueue(store, config)
         self.admin_token = secrets.token_urlsafe(32)
         self._httpd: Optional[ThreadingHTTPServer] = None
@@ -997,6 +1027,8 @@ class IcoGenServer:
             "store": self.store,
             "queue": self.queue,
             "config": self.config,
+            "config_path": self.config_path,
+            "config_lock": self._config_lock,
             "admin_token": self.admin_token,
             "require_auth": self.require_auth,
             # 路由表存在类上，值是未绑定的函数；分发时由 do_GET 传 self。
@@ -1033,9 +1065,13 @@ class IcoGenServer:
         LOGGER.info("服务已关闭")
 
 
-def serve_forever(config: AppConfig, store: LocalStore) -> None:
+def serve_forever(
+    config: AppConfig,
+    store: LocalStore,
+    config_path: Optional[Path] = None,
+) -> None:
     """阻塞式启动（供 CLI 使用）。"""
-    server = IcoGenServer(config, store)
+    server = IcoGenServer(config, store, config_path)
     host, port = server.start()
     print(f"IcoGenerator 后台服务已启动：http://{host}:{port}")
     print(f"管理员令牌：{server.admin_token}")

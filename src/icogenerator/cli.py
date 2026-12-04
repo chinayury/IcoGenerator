@@ -461,7 +461,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     output_root = resolve_output_dir(config)
     store = LocalStore(output_root)
-    serve_forever(config, store)
+    serve_forever(config, store, args.config)
     return 0
 
 

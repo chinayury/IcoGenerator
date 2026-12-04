@@ -36,6 +36,15 @@ NEAR_LIMIT_RATIO = 0.8
 # 极少被浏览器或操作系统选中的尺寸（docs/08 要点 3，多份资料交叉验证一致）。
 LOW_VALUE_SIZES = ("64", "128")
 
+# 浏览器标签页代表性背景与 WCAG 对比度阈值。
+TAB_BACKGROUNDS = {
+    "light": (245, 245, 245),
+    "dark": (45, 45, 45),
+}
+TAB_CONTRAST_THRESHOLD = 3.0
+TAB_VISIBLE_RATIO = 0.75
+TAB_AUDIT_SIZE = 32
+
 
 @dataclass(frozen=True)
 class QualityHint:
@@ -118,6 +127,61 @@ def source_hints(
     return hints
 
 
+def _relative_luminance(rgb: Tuple[int, int, int]) -> float:
+    """计算 WCAG 相对亮度。"""
+    channels = []
+    for value in rgb:
+        srgb = value / 255.0
+        channels.append(srgb / 12.92 if srgb <= 0.04045 else ((srgb + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_ratio(first: Tuple[int, int, int], second: Tuple[int, int, int]) -> float:
+    luminance_a = _relative_luminance(first)
+    luminance_b = _relative_luminance(second)
+    lighter, darker = max(luminance_a, luminance_b), min(luminance_a, luminance_b)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def visibility_hints(image: Image.Image) -> List[QualityHint]:
+    """评估图标在代表性浅色/深色浏览器标签页中的可见性。
+
+    只提供非阻断建议：将源图等比缩放到 32px，分别合成到浅色和深色标签背景，
+    统计可见像素中达到 WCAG 3:1 对比度的比例。
+    """
+    rgba = image.convert("RGBA")
+    rgba.thumbnail((TAB_AUDIT_SIZE, TAB_AUDIT_SIZE), Image.Resampling.LANCZOS)
+    if rgba.width == 0 or rgba.height == 0:
+        return [QualityHint(LEVEL_WARNING, "tab_invisible_transparent", "源图没有可见像素，生成的图标可能无法在标签页中显示。")]
+
+    alpha = rgba.getchannel("A")
+    visible_points = [(x, y) for y in range(rgba.height) for x in range(rgba.width) if alpha.getpixel((x, y)) > 127]
+    if not visible_points:
+        return [QualityHint(LEVEL_WARNING, "tab_invisible_transparent", "源图完全透明，生成的图标可能无法在标签页中显示。")]
+
+    weak_themes = []
+    offset = ((TAB_AUDIT_SIZE - rgba.width) // 2, (TAB_AUDIT_SIZE - rgba.height) // 2)
+    for theme, background in TAB_BACKGROUNDS.items():
+        canvas = Image.new("RGBA", (TAB_AUDIT_SIZE, TAB_AUDIT_SIZE), (*background, 255))
+        canvas.alpha_composite(rgba, offset)
+        pixels = canvas.load()
+        clear = 0
+        for x, y in visible_points:
+            if _contrast_ratio(pixels[(offset[0] + x, offset[1] + y)][:3], background) >= TAB_CONTRAST_THRESHOLD:
+                clear += 1
+        if clear / len(visible_points) < TAB_VISIBLE_RATIO:
+            weak_themes.append(theme)
+
+    if not weak_themes:
+        return []
+    theme_text = "、".join("浅色" if theme == "light" else "深色" for theme in weak_themes)
+    return [QualityHint(
+        LEVEL_WARNING,
+        "tab_low_contrast",
+        f"图标在{theme_text}标签页中的可见像素对比度不足 3:1 的比例低于 75%，可能难以辨认；建议增加主体与背景的对比。",
+    )]
+
+
 def cost_hints(size_bytes: int, sizes: Sequence[Tuple[int, int]]) -> List[QualityHint]:
     """基于生成结果体积给出提示。
 
@@ -166,8 +230,9 @@ def quality_hints(
     target_sizes: Sequence[Tuple[int, int]],
     ico_bytes: bytes | None = None,
 ) -> List[QualityHint]:
-    """汇总源图与体积两类提示，供界面层一次性展示。"""
+    """汇总源图、标签页可见性与体积提示，供界面层一次性展示。"""
     hints = source_hints(image, target_sizes)
+    hints.extend(visibility_hints(image))
     if ico_bytes is not None:
         hints.extend(cost_hints(len(ico_bytes), target_sizes))
     return hints
@@ -219,6 +284,7 @@ __all__ = [
     "NEAR_LIMIT_RATIO",
     "QualityHint",
     "source_hints",
+    "visibility_hints",
     "cost_hints",
     "quality_hints",
     "hints_to_dicts",
