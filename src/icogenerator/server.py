@@ -21,7 +21,6 @@ import logging
 import secrets
 import threading
 import time
-import zipfile
 from copy import deepcopy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,6 +46,7 @@ from .core import (
     build_ico,
     build_ico_bundle,
     build_site_assets_zip,
+    build_zip_bytes,
     decode_image,
     describe_site_assets,
     estimate_ico_cost,
@@ -972,12 +972,11 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         if not bundle:
             raise IcogenError("没有可打包的尺寸")
 
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for (width, height), data in sorted(bundle.items()):
-                archive.writestr(f"icon_{width}x{height}.ico", data)
-
-        self._send_binary(buffer.getvalue(), "application/zip", "icons.zip", download=True)
+        files = {
+            f"icon_{width}x{height}.ico": data
+            for (width, height), data in sorted(bundle.items())
+        }
+        self._send_binary(build_zip_bytes(files), "application/zip", "icons.zip", download=True)
 
 
 def _safe_int(value: Any, default: int, low: int = 1, high: int = 100000) -> int:

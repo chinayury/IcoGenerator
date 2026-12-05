@@ -487,6 +487,22 @@ def build_site_assets(
     return assets
 
 
+def build_zip_bytes(files: Dict[str, bytes]) -> bytes:
+    """生成成员顺序、时间戳与权限固定的可复现 ZIP。"""
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+        for filename in sorted(files):
+            info = ZipInfo(filename, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o600 << 16
+            archive.writestr(info, files[filename])
+    return buffer.getvalue()
+
+
 def build_site_assets_zip(
     image: Image.Image,
     *,
@@ -507,9 +523,6 @@ def build_site_assets_zip(
     asset_base_path: str = "",
 ) -> bytes:
     """生成站点物料包并打包为 ZIP（内存内完成，不落临时文件）。"""
-    from io import BytesIO
-    from zipfile import ZIP_DEFLATED, ZipFile
-
     assets = build_site_assets(
         image,
         ico_sizes=ico_sizes,
@@ -529,11 +542,7 @@ def build_site_assets_zip(
         asset_base_path=asset_base_path,
     )
 
-    buffer = BytesIO()
-    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
-        for filename, data in sorted(assets.items()):
-            archive.writestr(filename, data)
-    return buffer.getvalue()
+    return build_zip_bytes(assets)
 
 
 def describe_site_assets() -> List[Dict[str, str]]:

@@ -52,6 +52,7 @@ from .core import (
     build_ico,
     build_ico_bundle,
     build_site_assets_zip,
+    build_zip_bytes,
     estimate_ico_cost,
     format_hints,
     make_png_preview,
@@ -1088,11 +1089,11 @@ class IcoGeneratorApp:
         if not path:
             return
         try:
-            from zipfile import ZIP_DEFLATED, ZipFile
-
-            with ZipFile(path, "w", ZIP_DEFLATED) as archive:
-                for (width, height), data in sorted(self.bundle.items()):
-                    archive.writestr(f"icon_{width}x{height}.ico", data)
+            files = {
+                f"icon_{width}x{height}.ico": data
+                for (width, height), data in sorted(self.bundle.items())
+            }
+            Path(path).write_bytes(build_zip_bytes(files))
             self._set_status(f"已打包：{Path(path).name}（{len(self.bundle)} 个文件）")
             LOGGER.info("打包导出 -> %s (%d 个尺寸)", path, len(self.bundle))
         except (OSError, ValueError) as exc:

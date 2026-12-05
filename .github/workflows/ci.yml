@@ -97,13 +97,14 @@ jobs:
           from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
           from unittest.mock import patch
+          from zipfile import ZipFile
 
           from PIL import Image, ImageChops
           from icogenerator.config import AppConfig, load_config, save_config
-          from icogenerator.core.assets import build_site_assets
+          from icogenerator.core.assets import build_site_assets, build_zip_bytes
           from icogenerator.core.errors import StorageConfigError
-          from icogenerator.core.icons import build_ico, build_ico_from_frames, read_ico_sizes
-          from icogenerator.core.imaging import trim_alpha_border
+          from icogenerator.core.icons import build_ico, build_ico_bundle, build_ico_from_frames, read_ico_sizes
+          from icogenerator.core.imaging import normalize_to_square, resize_for_ico, trim_alpha_border
           from icogenerator.core.quality import visibility_hints
           from icogenerator.queue import UploadQueue
           from icogenerator.server import IcoGenHandler, IcoGenServer
@@ -129,6 +130,12 @@ jobs:
           site_default = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True)
           site_trimmed = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True, trim=True)
           assert site_default["apple-touch-icon.png"] != site_trimmed["apple-touch-icon.png"]
+          zip_first = build_zip_bytes({"b.txt": b"2", "a.txt": b"1"})
+          zip_second = build_zip_bytes({"a.txt": b"1", "b.txt": b"2"})
+          assert zip_first == zip_second
+          with ZipFile(io.BytesIO(zip_first)) as archive:
+              assert archive.namelist() == ["a.txt", "b.txt"]
+              assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
           assert any(hint.code == "tab_invisible_transparent" for hint in visibility_hints(Image.new("RGBA", (32, 32), (0, 0, 0, 0))))
           assert any(hint.code == "tab_low_contrast" for hint in visibility_hints(Image.new("RGBA", (32, 32), (255, 255, 255, 255))))
 
@@ -146,6 +153,45 @@ jobs:
                   for size in (16, 32, 48):
                       decoded = icon.ico.getimage((size, size)).convert("RGBA")
                       assert ImageChops.difference(decoded, frames[(size, size)]).getbbox() is None
+
+          parity_source = Image.new("RGBA", (129, 65), (0, 0, 0, 0))
+          for y in range(65):
+              for x in range(129):
+                  if (x // 5 + y // 3) % 2 == 0:
+                      parity_source.putpixel((x, y), ((x * 13) % 256, (y * 17) % 256, (x + y) * 11 % 256, 255))
+          parity_sizes = [(16, 16), (32, 32), (48, 48), (256, 256)]
+          for bitmap_format in ("bmp", "png"):
+              for fit_mode in ("cover", "contain", "maskable", "stretch"):
+                  for padding, trim in ((0.0, False), (0.2, False), (0.0, True), (0.2, True)):
+                      options = {
+                          "bitmap_format": bitmap_format,
+                          "fit_mode": fit_mode,
+                          "padding": padding,
+                          "trim": trim,
+                          "trim_margin": 0.1 if trim else 0.0,
+                          "background": (17, 51, 86),
+                          "opaque_pad": trim,
+                      }
+                      merged = build_ico(parity_source, parity_sizes, **options)
+                      standalone = build_ico_bundle(parity_source, parity_sizes, **options)
+                      assert read_ico_sizes(merged) == parity_sizes
+                      with Image.open(io.BytesIO(merged)) as icon:
+                          for size in parity_sizes:
+                              merged_frame = icon.ico.getimage(size).convert("RGBA")
+                              with Image.open(io.BytesIO(standalone[size])) as single:
+                                  standalone_frame = single.convert("RGBA")
+                              assert ImageChops.difference(merged_frame, standalone_frame).getbbox() is None
+
+          for bitmap_format in ("bmp", "png"):
+              for size in ((16, 16), (256, 256)):
+                  square = normalize_to_square(parity_source, mode="contain", background=(1, 2, 3), opaque_pad=True, padding=0.1)
+                  legacy = io.BytesIO()
+                  resize_for_ico(square, size).save(legacy, format="ICO", sizes=[size], bitmap_format=bitmap_format)
+                  current = build_ico(
+                      parity_source, [size], bitmap_format=bitmap_format, fit_mode="contain",
+                      background=(1, 2, 3), opaque_pad=True, padding=0.1,
+                  )
+                  assert current == legacy.getvalue()
 
           with tempfile.TemporaryDirectory() as tmp:
               store = LocalStore(Path(tmp))

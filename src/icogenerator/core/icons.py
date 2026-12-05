@@ -159,16 +159,11 @@ def build_ico(
     Returns:
         完整的 ICO 文件字节。
 
-    实现说明（两个实测确认的 Pillow 行为，缺一不可）：
+    实现说明：
 
-    1. **必须用 ``sizes=``，不能用 ``save_all=True``。**
-       后者要求格式注册进 ``SAVE_ALL``，而 ICO 没有注册，
-       Pillow 10+ 会抛 ``KeyError: 'ICO'``。这是旧版核心功能 100% 崩溃的根因。
-
-    2. **基准图必须不小于最大目标尺寸。**
-       Pillow 的 ICO 插件会「静默跳过」所有大于基准图的尺寸：
-       基准 16px 配 6 个尺寸，实测只写出 1 个，且不报错。
-       因此先把基准图升采样到 max(sizes)，再交给 Pillow 缩放出全部尺寸。
+    每个目标尺寸都从同一规范化源图直接渲染，再通过 ``build_ico_from_frames``
+    组装为标准 ICO。这样合并 ICO 与独立 ICO 使用相同的重采样链，解码后的
+    逐帧像素保持一致；单尺寸输出保持历史字节形态。
     """
     if bitmap_format not in BITMAP_FORMATS:
         raise ValueError(f"未知的 ICO 帧格式：{bitmap_format}")
@@ -178,40 +173,8 @@ def build_ico(
         safe_zone=safe_zone, opaque_pad=opaque_pad, padding=padding,
         trim=trim, trim_margin=trim_margin,
     )
-
-    # 关键：基准图升采样到最大目标边长，避免 Pillow 静默丢弃大尺寸。
-    base_edge = max(max(s) for s in target_sizes)
-    base = resize_for_ico(square, (base_edge, base_edge))
-
-    buffer = io.BytesIO()
-    try:
-        base.save(buffer, format="ICO", sizes=target_sizes,
-                  bitmap_format=bitmap_format)
-    except IcogenError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 统一转换为业务异常并保留原链
-        raise IcogenError(
-            f"ICO 编码失败：{exc}",
-            hint="请更换源图后重试，若持续失败请反馈该文件",
-        ) from exc
-
-    produced = buffer.getvalue()
-
-    # 自检：编码结果必须真的包含全部请求的尺寸，否则宁可报错也不交付残缺 ICO。
-    try:
-        actual = read_ico_sizes(produced)
-    except Exception:  # noqa: BLE001 - 解析失败同样视为编码异常
-        raise IcogenError("ICO 编码结果无法解析") from None
-
-    missing = [s for s in target_sizes if s not in actual]
-    if missing:
-        raise IcogenError(
-            "ICO 编码结果不完整，缺少尺寸："
-            + "、".join(f"{w}x{h}" for w, h in missing),
-            hint="请反馈该场景，便于定位 Pillow 版本差异",
-        )
-
-    return produced
+    frames = {size: resize_for_ico(square, size) for size in target_sizes}
+    return build_ico_from_frames(frames, bitmap_format=bitmap_format)
 
 
 def build_ico_bundle(
