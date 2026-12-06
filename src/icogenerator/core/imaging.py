@@ -194,7 +194,10 @@ def _validate_mode_and_size(image: Image.Image, *, source: str) -> None:
 
 
 def rasterize_svg(data: bytes, size: int = SVG_RASTER_SIZE) -> Image.Image:
-    """把 SVG 栅格化为位图。
+    """把 SVG 栅格化为位图，并保留其固有宽高比。
+
+    仅指定输出宽度，避免非正方形 SVG 在进入 ``normalize_to_square`` 前被
+    强制成正方形，从而使 cover / contain / stretch 保持与位图一致的语义。
 
     SVG 是矢量格式，Pillow 不能直接解码；成熟同类项目（favigen、lupaxa、
     profullstack 等）都以外部库栅格化后接入同一套流水线（docs/09 要点 4.1）。
@@ -224,7 +227,7 @@ def rasterize_svg(data: bytes, size: int = SVG_RASTER_SIZE) -> Image.Image:
 
     try:
         png_bytes = cairosvg.svg2png(
-            bytestring=data, output_width=size, output_height=size
+            bytestring=data, output_width=size
         )
         image = Image.open(io.BytesIO(png_bytes))
         image.load()

@@ -93,7 +93,10 @@ jobs:
           python - <<'PY'
           import io
           import subprocess
+          import sys
           import tempfile
+          import threading
+          import types
           from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
           from unittest.mock import patch
@@ -104,7 +107,7 @@ jobs:
           from icogenerator.core.assets import build_site_assets, build_zip_bytes
           from icogenerator.core.errors import StorageConfigError
           from icogenerator.core.icons import build_ico, build_ico_bundle, build_ico_from_frames, read_ico_sizes
-          from icogenerator.core.imaging import normalize_to_square, resize_for_ico, trim_alpha_border
+          from icogenerator.core.imaging import normalize_to_square, rasterize_svg, resize_for_ico, trim_alpha_border
           from icogenerator.core.quality import visibility_hints
           from icogenerator.queue import UploadQueue
           from icogenerator.server import IcoGenHandler, IcoGenServer
@@ -127,6 +130,17 @@ jobs:
           assert trim_alpha_border(trim_source, 0.1).size == (40, 40)
           assert build_ico(trim_source, [(16, 16), (32, 32)]) == build_ico(trim_source, [(16, 16), (32, 32)], trim=False)
           assert build_ico(trim_source, [(16, 16), (32, 32)], trim=True) != build_ico(trim_source, [(16, 16), (32, 32)])
+          svg_output = io.BytesIO()
+          Image.new("RGBA", (128, 64), (20, 100, 200, 255)).save(svg_output, format="PNG")
+          svg_calls = []
+          def fake_svg2png(**kwargs):
+              svg_calls.append(kwargs)
+              return svg_output.getvalue()
+          with patch.dict(sys.modules, {"cairosvg": types.SimpleNamespace(svg2png=fake_svg2png)}):
+              rasterized = rasterize_svg(b"<svg viewBox='0 0 128 64'/>", size=64)
+          assert rasterized.size == (128, 64)
+          assert svg_calls and svg_calls[0].get("output_width") == 64
+          assert "output_height" not in svg_calls[0]
           site_default = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True)
           site_trimmed = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True, trim=True)
           assert site_default["apple-touch-icon.png"] != site_trimmed["apple-touch-icon.png"]
@@ -205,10 +219,61 @@ jobs:
               config.scheduler.enabled = False
               queue = UploadQueue(store, config)
               calls = []
-              queue.upload_pending = lambda: calls.append(True)
-              queue._stop.wait = lambda _timeout: False
-              queue._loop()
+              queue.upload_pending = lambda **kwargs: calls.append(True)
+              stop_event = threading.Event()
+              stop_event.wait = lambda _timeout: False
+              queue._loop(stop_event)
               assert not calls, "disabled scheduler started an upload round"
+
+              cancel_store = LocalStore(root / "cancel")
+              cancel_config = AppConfig()
+              cancel_config.storage.enabled = True
+              cancel_queue = UploadQueue(cancel_store, cancel_config)
+              records = [cancel_store.save_bytes(f"icon-{i}".encode(), f"icon-{i}.ico") for i in range(3)]
+              started = threading.Event()
+              release = threading.Event()
+              uploaded = []
+              def blocked_upload(artifact_id):
+                  uploaded.append(artifact_id)
+                  if len(uploaded) == 1:
+                      started.set()
+                      release.wait(5)
+                  return {"ok": True, "message": "ok", "object_key": ""}
+              cancel_queue.upload_one = blocked_upload
+              cancel_event = threading.Event()
+              worker = threading.Thread(target=lambda: cancel_queue.upload_pending(cancel_event=cancel_event))
+              worker.start()
+              assert started.wait(2)
+              cancel_event.set()
+              release.set()
+              worker.join(5)
+              assert uploaded == [records[0].artifact_id], uploaded
+
+              manual_calls = []
+              cancel_queue.upload_one = lambda artifact_id: manual_calls.append(artifact_id) or {"ok": True, "message": "ok", "object_key": ""}
+              cancel_queue.upload_pending()
+              assert len(manual_calls) == 3
+
+              lifecycle_queue = UploadQueue(LocalStore(root / "lifecycle"), AppConfig())
+              lifecycle_queue.config.scheduler.enabled = True
+              lifecycle_started = threading.Event()
+              lifecycle_release = threading.Event()
+              def blocked_worker():
+                  lifecycle_started.set()
+                  lifecycle_release.wait(5)
+              old_worker = threading.Thread(target=blocked_worker)
+              lifecycle_queue._worker = old_worker
+              lifecycle_queue._worker_stop = threading.Event()
+              old_worker.start()
+              assert lifecycle_started.wait(2)
+              lifecycle_queue.stop(timeout=0.01)
+              lifecycle_status = lifecycle_queue.status()
+              assert lifecycle_status["running"] is False
+              assert lifecycle_status["stopping"] is True
+              assert lifecycle_queue.start() is False
+              lifecycle_release.set()
+              old_worker.join(5)
+              assert lifecycle_queue.status()["stopping"] is False
 
           with tempfile.TemporaryDirectory() as tmp:
               root = Path(tmp)

@@ -789,6 +789,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 self.queue.restart()
             else:
                 self.queue.stop()
+            queue_status = self.queue.status()
 
         self._send_json({
             "ok": True,
@@ -800,6 +801,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 "batch_size": scheduler.batch_size,
                 "max_retries": scheduler.max_retries,
             },
+            "queue": queue_status,
         })
 
     def _handle_prune(self) -> None:
@@ -839,10 +841,20 @@ class IcoGenHandler(BaseHTTPRequestHandler):
 
             if action == "start":
                 started = self.queue.start()
-                message = "定时上传已启动" if started else "定时上传已在运行"
+                queue_status = self.queue.status()
+                if started:
+                    message = "定时上传已启动"
+                elif queue_status.get("stopping"):
+                    message = "定时上传正在停止，当前上传完成后请重试"
+                else:
+                    message = "定时上传已在运行"
             elif action == "stop":
                 self.queue.stop()
-                message = "定时上传已停止"
+                queue_status = self.queue.status()
+                message = (
+                    "定时上传正在停止，当前上传完成后退出"
+                    if queue_status.get("stopping") else "定时上传已停止"
+                )
             else:
                 message = "当前状态"
 

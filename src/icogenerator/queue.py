@@ -32,8 +32,9 @@ class UploadQueue:
         self.store = store
         self.config = config
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._inflight = set()
-        self._stop = threading.Event()
+        self._worker_stop: Optional[threading.Event] = None
         self._worker: Optional[threading.Thread] = None
         self._last_run: float = 0.0
         self._last_error: str = ""
@@ -43,9 +44,14 @@ class UploadQueue:
 
     def status(self) -> Dict[str, object]:
         """队列状态快照（供管理后台展示）。"""
+        with self._lifecycle_lock:
+            worker = self._worker
+            stop_event = self._worker_stop
+        alive = worker is not None and worker.is_alive()
         with self._lock:
             return {
-                "running": self._worker is not None and self._worker.is_alive(),
+                "running": alive and not (stop_event is not None and stop_event.is_set()),
+                "stopping": alive and stop_event is not None and stop_event.is_set(),
                 "inflight": sorted(self._inflight),
                 "last_run_epoch": self._last_run,
                 "last_error": self._last_error,
@@ -121,11 +127,17 @@ class UploadQueue:
         LOGGER.info("上传成功：%s -> %s", record.filename, object_key)
         return {"ok": True, "message": "上传成功", "object_key": object_key}
 
-    def upload_pending(self, limit: Optional[int] = None) -> Dict[str, object]:
+    def upload_pending(
+        self,
+        limit: Optional[int] = None,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, object]:
         """批量上传待处理产物。
 
         Args:
             limit: 本轮最多上传数量，默认取配置的 batch_size。
+            cancel_event: 可选的调度取消信号；仅影响本轮后续条目，不取消已开始的上传。
         """
         if not self.config.storage.enabled:
             return {"ok": False, "message": "对象存储未启用", "uploaded": 0, "failed": 0}
@@ -139,6 +151,8 @@ class UploadQueue:
         failed = 0
         for record in pending:
             with self._lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 if record.artifact_id in self._inflight:
                     continue
                 self._inflight.add(record.artifact_id)
@@ -164,55 +178,73 @@ class UploadQueue:
 
     # ---------------- 后台调度 ----------------
 
-    def _loop(self) -> None:
+    def _loop(self, stop_event: threading.Event) -> None:
         """后台线程主循环。
 
-        使用 ``Event.wait`` 而非 ``sleep``，保证 stop() 能立即唤醒退出。
+        使用每个 worker 独立的 ``Event.wait``，保证 stop() 能立即唤醒退出，
+        且旧 worker 不会被后续 start() 重新取消停止。
         """
         interval_seconds = max(1, self.config.scheduler.interval_minutes) * 60
         LOGGER.info("定时上传已启动，间隔 %d 分钟", self.config.scheduler.interval_minutes)
 
-        while not self._stop.is_set():
-            # 启动后先等一个间隔，避免与手动上传抢占
-            if self._stop.wait(interval_seconds):
-                break
-            # 配置可能在休眠期间被禁用；即使调用方忘记 stop，也不再发起新一轮上传。
-            if not self.config.scheduler.enabled:
-                break
-            try:
-                result = self.upload_pending()
-                LOGGER.info("定时上传轮次：%s", result["message"])
-            except Exception as exc:  # noqa: BLE001 - 线程必须存活
-                LOGGER.exception("定时上传轮次异常：%s", exc)
-
-        LOGGER.info("定时上传线程已退出")
+        try:
+            while not stop_event.is_set():
+                # 启动后先等一个间隔，避免与手动上传抢占
+                if stop_event.wait(interval_seconds):
+                    break
+                # 配置可能在休眠期间被禁用；即使调用方忘记 stop，也不再发起新一轮上传。
+                if not self.config.scheduler.enabled:
+                    break
+                try:
+                    result = self.upload_pending(cancel_event=stop_event)
+                    LOGGER.info("定时上传轮次：%s", result["message"])
+                except Exception as exc:  # noqa: BLE001 - 线程必须存活
+                    LOGGER.exception("定时上传轮次异常：%s", exc)
+        finally:
+            with self._lifecycle_lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                    self._worker_stop = None
+            LOGGER.info("定时上传线程已退出")
 
     def start(self) -> bool:
         """启动定时上传线程。
 
         Returns:
-            是否成功启动（已运行或未启用时返回 False）。
+            是否成功启动（已运行、停止中或未启用时返回 False）。
         """
         if not self.config.scheduler.enabled:
             LOGGER.info("定时上传未启用")
             return False
-        if self._worker is not None and self._worker.is_alive():
-            return False
-
-        self._stop.clear()
-        self._worker = threading.Thread(
-            target=self._loop, name="icogen-uploader", daemon=True
-        )
-        self._worker.start()
-        return True
+        with self._lifecycle_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return False
+            stop_event = threading.Event()
+            self._worker_stop = stop_event
+            self._worker = threading.Thread(
+                target=self._loop, args=(stop_event,), name="icogen-uploader", daemon=True
+            )
+            self._worker.start()
+            return True
 
     def stop(self, timeout: float = 5.0) -> None:
-        """停止定时上传线程。"""
-        self._stop.set()
-        worker = self._worker
-        if worker is not None and worker.is_alive():
+        """停止定时上传线程。
+
+        超时后保留仍存活的 worker 引用，状态会显示为 stopping；在当前单次
+        上传完成前不会启动替代 worker，避免并行上传。
+        """
+        with self._lifecycle_lock:
+            stop_event = self._worker_stop
+            worker = self._worker
+        if stop_event is not None:
+            with self._lock:
+                stop_event.set()
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
             worker.join(timeout=timeout)
-        self._worker = None
+        with self._lifecycle_lock:
+            if self._worker is worker and worker is not None and not worker.is_alive():
+                self._worker = None
+                self._worker_stop = None
 
     def restart(self) -> bool:
         """按最新配置重启调度（管理后台改配置后调用）。"""
