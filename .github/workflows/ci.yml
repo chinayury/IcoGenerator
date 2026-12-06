@@ -208,7 +208,8 @@ jobs:
                   assert current == legacy.getvalue()
 
           with tempfile.TemporaryDirectory() as tmp:
-              store = LocalStore(Path(tmp))
+              root = Path(tmp)
+              store = LocalStore(root)
               def save(index):
                   return store.save_bytes(f"icon-{index}".encode(), f"icon-{index}.ico")
               with ThreadPoolExecutor(max_workers=8) as pool:
