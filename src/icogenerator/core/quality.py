@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
 
@@ -143,21 +144,36 @@ def _contrast_ratio(first: Tuple[int, int, int], second: Tuple[int, int, int]) -
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def _audit_frame(ico_bytes: bytes | None) -> Image.Image | None:
+    """从生成 ICO 中选取最接近 32px 的帧；距离相同时优先较小帧。"""
+    if not ico_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(ico_bytes)) as icon:
+            sizes = list(icon.ico.sizes())
+            if not sizes:
+                return None
+            size = min(sizes, key=lambda item: (abs(item[0] - TAB_AUDIT_SIZE), item[0]))
+            return icon.ico.getimage(size).convert("RGBA")
+    except Exception:  # noqa: BLE001 - 质量提示不能阻断生成
+        return None
+
+
 def visibility_hints(image: Image.Image) -> List[QualityHint]:
     """评估图标在代表性浅色/深色浏览器标签页中的可见性。
 
-    只提供非阻断建议：将源图等比缩放到 32px，分别合成到浅色和深色标签背景，
+    只提供非阻断建议：将待审计帧等比缩放到 32px，分别合成到浅色和深色标签背景，
     统计可见像素中达到 WCAG 3:1 对比度的比例。
     """
     rgba = image.convert("RGBA")
     rgba.thumbnail((TAB_AUDIT_SIZE, TAB_AUDIT_SIZE), Image.Resampling.LANCZOS)
     if rgba.width == 0 or rgba.height == 0:
-        return [QualityHint(LEVEL_WARNING, "tab_invisible_transparent", "源图没有可见像素，生成的图标可能无法在标签页中显示。")]
+        return [QualityHint(LEVEL_WARNING, "tab_invisible_transparent", "图标没有可见像素，生成的图标可能无法在标签页中显示。")]
 
     alpha = rgba.getchannel("A")
     visible_points = [(x, y) for y in range(rgba.height) for x in range(rgba.width) if alpha.getpixel((x, y)) > 127]
     if not visible_points:
-        return [QualityHint(LEVEL_WARNING, "tab_invisible_transparent", "源图完全透明，生成的图标可能无法在标签页中显示。")]
+        return [QualityHint(LEVEL_WARNING, "tab_invisible_transparent", "图标完全透明，生成的图标可能无法在标签页中显示。")]
 
     weak_themes = []
     offset = ((TAB_AUDIT_SIZE - rgba.width) // 2, (TAB_AUDIT_SIZE - rgba.height) // 2)
@@ -232,7 +248,8 @@ def quality_hints(
 ) -> List[QualityHint]:
     """汇总源图、标签页可见性与体积提示，供界面层一次性展示。"""
     hints = source_hints(image, target_sizes)
-    hints.extend(visibility_hints(image))
+    audit_image = _audit_frame(ico_bytes)
+    hints.extend(visibility_hints(audit_image if audit_image is not None else image))
     if ico_bytes is not None:
         hints.extend(cost_hints(len(ico_bytes), target_sizes))
     return hints

@@ -108,7 +108,7 @@ jobs:
           from icogenerator.core.errors import StorageConfigError
           from icogenerator.core.icons import build_ico, build_ico_bundle, build_ico_from_frames, read_ico_sizes
           from icogenerator.core.imaging import normalize_to_square, rasterize_svg, resize_for_ico, trim_alpha_border
-          from icogenerator.core.quality import visibility_hints
+          from icogenerator.core.quality import _audit_frame, quality_hints, visibility_hints
           from icogenerator.queue import UploadQueue
           from icogenerator.server import IcoGenHandler, IcoGenServer
           from icogenerator.storage import LocalStore
@@ -152,6 +152,34 @@ jobs:
               assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
           assert any(hint.code == "tab_invisible_transparent" for hint in visibility_hints(Image.new("RGBA", (32, 32), (0, 0, 0, 0))))
           assert any(hint.code == "tab_low_contrast" for hint in visibility_hints(Image.new("RGBA", (32, 32), (255, 255, 255, 255))))
+          audit_source = Image.new("RGBA", (128, 32), (0, 0, 0, 0))
+          audit_source.paste((128, 128, 128, 255), (0, 0, 16, 16))
+          assert visibility_hints(audit_source) == []
+          audit_ico = build_ico(audit_source, [(32, 32)], fit_mode="cover")
+          assert any(hint.code == "tab_invisible_transparent" for hint in quality_hints(audit_source, [(32, 32)], audit_ico))
+          for bitmap_format in ("bmp", "png"):
+              for fit_mode in ("cover", "contain", "maskable", "stretch"):
+                  for padding, trim in ((0.0, False), (0.2, True)):
+                      options = {
+                          "bitmap_format": bitmap_format,
+                          "fit_mode": fit_mode,
+                          "padding": padding,
+                          "trim": trim,
+                          "trim_margin": 0.1 if trim else 0.0,
+                          "background": (17, 51, 86),
+                          "opaque_pad": trim,
+                      }
+                      generated = build_ico(audit_source, [(16, 16), (32, 32), (48, 48)], **options)
+                      frame = _audit_frame(generated)
+                      assert frame is not None and frame.size == (32, 32)
+                      expected = [hint.code for hint in visibility_hints(frame)]
+                      actual = [hint.code for hint in quality_hints(audit_source, [(16, 16), (32, 32), (48, 48)], generated) if hint.code.startswith("tab_")]
+                      assert actual == expected
+          assert _audit_frame(build_ico(audit_source, [(16, 16), (48, 48)])).size == (16, 16)
+          assert _audit_frame(build_ico(audit_source, [(16, 16), (256, 256)])).size == (16, 16)
+          assert _audit_frame(b"not an ico") is None
+          fallback = lambda data: [hint.code for hint in quality_hints(audit_source, [(32, 32)], data) if hint.code.startswith("tab_")]
+          assert fallback(None) == fallback(b"not an ico")
 
           frames = {}
           for size in (16, 32, 48):
