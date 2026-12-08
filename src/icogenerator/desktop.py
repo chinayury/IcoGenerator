@@ -25,6 +25,7 @@ import os
 import sys
 import threading
 import tkinter as tk
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -53,6 +54,7 @@ from .core import (
     build_ico_bundle,
     build_site_assets_zip,
     build_zip_bytes,
+    decode_image,
     estimate_ico_cost,
     format_hints,
     make_png_preview,
@@ -60,7 +62,7 @@ from .core import (
     worst_level,
 )
 from .core.errors import IcogenError
-from .core.imaging import normalize_to_square, open_image_file
+from .core.imaging import normalize_to_square
 from .storage import LocalStore
 
 LOGGER = logging.getLogger(__name__)
@@ -82,6 +84,40 @@ FIT_MODES = (
     ("maskable（PWA 安全区，内容缩到 80%）", "maskable"),
     ("stretch（强制拉伸，兼容旧版）", "stretch"),
 )
+
+
+@dataclass(frozen=True)
+class GenerationSnapshot:
+    """最近一次成功生成时使用的不可变导出参数。"""
+
+    image: Image.Image
+    sizes: tuple[tuple[int, int], ...]
+    fit_mode: str
+    safe_zone: float
+    background: tuple[int, int, int]
+    opaque_pad: bool
+    padding: float
+    trim: bool
+    trim_margin: float
+    asset_set: str
+    source_svg: bytes | None = None
+
+
+def build_site_assets_from_snapshot(snapshot: GenerationSnapshot) -> bytes:
+    """使用生成快照构建站点物料包，避免导出时读取已变化的控件。"""
+    return build_site_assets_zip(
+        snapshot.image,
+        ico_sizes=snapshot.sizes,
+        fit_mode=snapshot.fit_mode,
+        safe_zone=snapshot.safe_zone,
+        background=snapshot.background,
+        opaque_pad=snapshot.opaque_pad,
+        padding=snapshot.padding,
+        trim=snapshot.trim,
+        trim_margin=snapshot.trim_margin,
+        asset_set=snapshot.asset_set,
+        source_svg=snapshot.source_svg,
+    )
 
 
 def _setup_logging() -> None:
@@ -117,9 +153,11 @@ class IcoGeneratorApp:
         # 运行时状态
         self.image: Image.Image | None = None
         self.image_path: str = ""
+        self.source_svg: bytes | None = None
         self.merged_ico: bytes | None = None
         self.bundle: dict[tuple[int, int], bytes] = {}
         self.artifact_id: str = ""
+        self._generation_snapshot: GenerationSnapshot | None = None
         self.size_vars: dict[tuple[int, int], tk.BooleanVar] = {}
         self._photo_refs: list[ImageTk.PhotoImage] = []  # 防止 GC 回收图片
 
@@ -793,7 +831,9 @@ class IcoGeneratorApp:
     def load_image(self, path: str) -> None:
         """加载源图。所有失败都以业务异常呈现，不抛裸栈。"""
         try:
-            image = open_image_file(path)
+            raw = Path(path).read_bytes()
+            image = decode_image(raw, filename=Path(path).name)
+            source_svg = raw if Path(path).suffix.lower() == ".svg" else None
         except IcogenError as exc:
             LOGGER.warning("加载失败 %s：%s", path, exc)
             self._set_status(f"加载失败：{exc}")
@@ -807,10 +847,12 @@ class IcoGeneratorApp:
 
         self.image = image
         self.image_path = path
+        self.source_svg = source_svg
         # 换图后旧的生成结果失效
         self.merged_ico = None
         self.bundle = {}
         self.artifact_id = ""
+        self._generation_snapshot = None
         self._set_status(f"已载入 {Path(path).name}（{image.width}×{image.height}）")
         LOGGER.info("载入图片 %s (%sx%s)", path, image.width, image.height)
 
@@ -884,6 +926,19 @@ class IcoGeneratorApp:
             self.merged_ico = merged
             self.bundle = bundle
             self.artifact_id = record.artifact_id
+            self._generation_snapshot = GenerationSnapshot(
+                image=self.image,
+                sizes=tuple(sizes),
+                fit_mode=fit_mode,
+                safe_zone=safe_zone,
+                background=background,
+                opaque_pad=opaque_pad,
+                padding=padding,
+                trim=trim,
+                trim_margin=trim_margin,
+                asset_set=self.site_asset_set_var.get(),
+                source_svg=self.source_svg,
+            )
 
             self._render_result_preview(sizes)
             self.save_merged_btn.configure(state=tk.NORMAL)
@@ -1024,7 +1079,8 @@ class IcoGeneratorApp:
         maskable 变体、mstile、manifest.json、browserconfig.xml、
         可直接粘贴的 HTML 片段，以及记录全部参数与用途的 MANIFEST.txt。
         """
-        if self.image is None:
+        if self._generation_snapshot is None:
+            messagebox.showinfo("提示", "请先成功生成 ICO，再导出站点物料包。", parent=self.root)
             return
 
         path = filedialog.asksaveasfilename(
@@ -1035,21 +1091,7 @@ class IcoGeneratorApp:
             return
 
         try:
-            sizes = self._selected_sizes() or None
-            safe_zone, background, opaque_pad, padding = self._quality_params()
-            trim, trim_margin = self._trim_params()
-            data = build_site_assets_zip(
-                self.image,
-                ico_sizes=sizes or [(16, 16), (32, 32), (48, 48)],
-                fit_mode=self._current_fit_mode(),
-                safe_zone=safe_zone,
-                background=background,
-                opaque_pad=opaque_pad,
-                padding=padding,
-                trim=trim,
-                trim_margin=trim_margin,
-                asset_set=self.site_asset_set_var.get(),
-            )
+            data = build_site_assets_from_snapshot(self._generation_snapshot)
             Path(path).write_bytes(data)
 
             record = self.store.save_bundle(data, base_name="site-assets")

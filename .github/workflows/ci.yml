@@ -92,6 +92,7 @@ jobs:
           set -euo pipefail
           python - <<'PY'
           import io
+          import json
           import subprocess
           import sys
           import tempfile
@@ -104,7 +105,7 @@ jobs:
 
           from PIL import Image, ImageChops
           from icogenerator.config import AppConfig, load_config, save_config
-          from icogenerator.core.assets import build_site_assets, build_zip_bytes
+          from icogenerator.core.assets import build_site_assets, build_zip_bytes, merge_manifest
           from icogenerator.core.errors import StorageConfigError
           from icogenerator.core.icons import build_ico, build_ico_bundle, build_ico_from_frames, read_ico_sizes
           from icogenerator.core.imaging import normalize_to_square, rasterize_svg, resize_for_ico, trim_alpha_border
@@ -144,6 +145,17 @@ jobs:
           site_default = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True)
           site_trimmed = build_site_assets(trim_source, fit_mode="contain", opaque_pad=True, trim=True)
           assert site_default["apple-touch-icon.png"] != site_trimmed["apple-touch-icon.png"]
+          svg_source = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#1464c8"/></svg>'
+          svg_assets = build_site_assets(trim_source, source_svg=svg_source, asset_base_path="/icons")
+          svg_manifest = json.loads(svg_assets["manifest.json"])
+          assert {"src": "/icons/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"} in svg_manifest["icons"]
+          plain_manifest = json.loads(build_site_assets(trim_source)["manifest.json"])
+          assert all(icon["type"] != "image/svg+xml" for icon in plain_manifest["icons"])
+          existing_manifest = json.dumps({"name": "Custom", "icons": [{"src": "favicon.svg", "sizes": "any", "type": "image/svg+xml"}, {"src": "/custom.ico", "sizes": "32x32", "type": "image/x-icon"}]})
+          merged_manifest = json.loads(merge_manifest(existing_manifest, include_svg=True, asset_base_path="/icons"))
+          assert any(icon["src"] == "/icons/favicon.svg" for icon in merged_manifest["icons"])
+          assert any(icon["src"] == "/custom.ico" for icon in merged_manifest["icons"])
+          assert merged_manifest["name"] == "Custom"
           zip_first = build_zip_bytes({"b.txt": b"2", "a.txt": b"1"})
           zip_second = build_zip_bytes({"a.txt": b"1", "b.txt": b"2"})
           assert zip_first == zip_second
@@ -387,6 +399,66 @@ jobs:
               assert server.config.scheduler.interval_minutes == 45
               assert server.config_path == config_path.resolve()
           print("robustness regressions passed")
+          PY
+
+      - name: Desktop export snapshot regression
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import io
+          import tempfile
+          import zipfile
+          from pathlib import Path
+          from unittest.mock import patch
+
+          from PIL import Image
+          from icogenerator.core.icons import build_ico
+          from icogenerator.desktop import GenerationSnapshot, IcoGeneratorApp, build_site_assets_from_snapshot
+
+          source = Image.new("RGBA", (96, 48), (0, 0, 0, 0))
+          source.paste((20, 100, 200, 255), (8, 8, 88, 40))
+          sizes = ((16, 16), (32, 32), (48, 48))
+          options = {
+              "fit_mode": "contain", "safe_zone": 0.8, "background": (17, 51, 86),
+              "opaque_pad": True, "padding": 0.2, "trim": True, "trim_margin": 0.1,
+          }
+          snapshot = GenerationSnapshot(source, sizes, **options, asset_set="minimal")
+          package = build_site_assets_from_snapshot(snapshot)
+          merged = build_ico(source, list(sizes), **options)
+          with zipfile.ZipFile(io.BytesIO(package)) as archive:
+              assert archive.read("favicon.ico") == merged
+              assert "favicon.svg" not in archive.namelist()
+
+          svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 48"><rect width="96" height="48" fill="#1464c8"/></svg>'
+          svg_snapshot = GenerationSnapshot(source, sizes, **options, asset_set="full", source_svg=svg)
+          with zipfile.ZipFile(io.BytesIO(build_site_assets_from_snapshot(svg_snapshot))) as archive:
+              assert archive.read("favicon.svg") == svg
+              assert b"favicon.svg" in archive.read("site-icon.html")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              svg_path = root / "Upper Case.SVG"
+              svg_path.write_bytes(svg)
+              app = IcoGeneratorApp.__new__(IcoGeneratorApp)
+              app._generation_snapshot = snapshot
+              app.merged_ico = b"old"
+              app.bundle = {}
+              app.artifact_id = "old"
+              app._set_status = lambda *args, **kwargs: None
+              app._reset_export_buttons = lambda: None
+              app._render_source_preview = lambda: None
+              app._refresh_warnings = lambda: None
+              app._refresh_size_hint = lambda: None
+              app.file_label = type("Label", (), {"configure": lambda self, **kwargs: None})()
+              app.generate_btn = type("Button", (), {"configure": lambda self, **kwargs: None})()
+              with patch("icogenerator.desktop.decode_image", return_value=source) as decode:
+                  app.load_image(str(svg_path))
+              assert app.source_svg == svg
+              assert app._generation_snapshot is None
+              assert app.merged_ico is None
+              assert decode.call_args.args[0] == svg
+          print("desktop snapshot regressions passed")
           PY
 
   build-dist:

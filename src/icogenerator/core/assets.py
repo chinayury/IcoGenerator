@@ -116,7 +116,11 @@ def normalize_asset_base_path(value: str) -> str:
     return "/" + "/".join(parts)
 
 
-def _manifest_icons(include_maskable: bool, asset_base_path: str = "") -> List[Dict[str, str]]:
+def _manifest_icons(
+    include_maskable: bool,
+    asset_base_path: str = "",
+    include_svg: bool = False,
+) -> List[Dict[str, str]]:
     prefix = f"{asset_base_path}/" if asset_base_path else ""
     icons = [
         {"src": f"{prefix}android-chrome-{w}x{h}.png", "sizes": f"{w}x{h}",
@@ -130,6 +134,13 @@ def _manifest_icons(include_maskable: bool, asset_base_path: str = "") -> List[D
             "type": "image/png",
             "purpose": "maskable",
         })
+    if include_svg:
+        icons.append({
+            "src": f"{prefix}{SVG_FAVICON_FILENAME}",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any",
+        })
     return icons
 
 
@@ -141,6 +152,7 @@ def build_manifest(
     background_color: str = DEFAULT_BACKGROUND_COLOR,
     display: str = DEFAULT_DISPLAY,
     include_maskable: bool = True,
+    include_svg: bool = False,
     asset_base_path: str = "",
 ) -> str:
     """生成 PWA Web App Manifest。
@@ -152,7 +164,7 @@ def build_manifest(
     manifest = {
         "name": name,
         "short_name": short,
-        "icons": _manifest_icons(include_maskable, prefix),
+        "icons": _manifest_icons(include_maskable, prefix, include_svg),
         "theme_color": theme_color,
         "background_color": background_color,
         "display": display,
@@ -162,7 +174,11 @@ def build_manifest(
 
 
 def merge_manifest(
-    existing_text: str, *, include_maskable: bool = True, asset_base_path: str = ""
+    existing_text: str,
+    *,
+    include_maskable: bool = True,
+    include_svg: bool = False,
+    asset_base_path: str = "",
 ) -> str:
     """把本项目的图标物料合并进用户既有的 manifest.json（借鉴要点 A3）。
 
@@ -190,11 +206,11 @@ def merge_manifest(
     asset_base_path = normalize_asset_base_path(asset_base_path)
     generated_paths = {
         prefix + icon["src"]
-        for icon in _manifest_icons(include_maskable=True)
+        for icon in _manifest_icons(True, include_svg=True)
         for prefix in ("", "./", "/")
     }
     if asset_base_path:
-        generated_paths.update(icon["src"] for icon in _manifest_icons(True, asset_base_path))
+        generated_paths.update(icon["src"] for icon in _manifest_icons(True, asset_base_path, True))
     icons = data.get("icons")
     kept = []
     if isinstance(icons, list):
@@ -205,7 +221,7 @@ def merge_manifest(
             if not isinstance(src, str) or src.split("?", 1)[0].split("#", 1)[0] not in generated_paths:
                 kept.append(entry)
 
-    kept.extend(_manifest_icons(include_maskable, asset_base_path))
+    kept.extend(_manifest_icons(include_maskable, asset_base_path, include_svg))
 
     merged = dict(data)
     merged["icons"] = kept
@@ -463,13 +479,14 @@ def build_site_assets(
     if existing_manifest:
         # 用户既有 manifest：只合并 icons，其余字段原样保留
         assets["manifest.json"] = merge_manifest(
-            existing_manifest, include_maskable=include_maskable, asset_base_path=asset_base_path,
+            existing_manifest, include_maskable=include_maskable, include_svg=include_svg,
+            asset_base_path=asset_base_path,
         ).encode("utf-8")
     else:
         assets["manifest.json"] = build_manifest(
             name=name, theme_color=theme_color,
             background_color=DEFAULT_BACKGROUND_COLOR, include_maskable=include_maskable,
-            asset_base_path=asset_base_path,
+            include_svg=include_svg, asset_base_path=asset_base_path,
         ).encode("utf-8")
     assets["site-icon.html"] = build_html_snippet(
         include_svg=include_svg, include_mstile=not minimal, theme_color=theme_color,
