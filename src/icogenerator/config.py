@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import stat
 import tempfile
@@ -62,9 +63,27 @@ class StorageConfig:
     def validate(self) -> None:
         """校验配置完整性。
 
+        即使上传当前关闭，也校验字段类型，避免坏配置在下次启用时
+        才以 ``TypeError`` 的形式崩溃。
+
         Raises:
             StorageConfigError: 启用上传但配置缺失或非法。
         """
+        if not isinstance(self.enabled, bool):
+            raise StorageConfigError("storage.enabled 必须是布尔值")
+        for name in ("endpoint", "region", "bucket", "access_key", "secret_key", "prefix"):
+            if not isinstance(getattr(self, name), str):
+                raise StorageConfigError(f"storage.{name} 必须是字符串")
+        for name in ("path_style", "use_ssl"):
+            if not isinstance(getattr(self, name), bool):
+                raise StorageConfigError(f"storage.{name} 必须是布尔值")
+        if isinstance(self.timeout, bool) or not isinstance(self.timeout, int):
+            raise StorageConfigError("storage.timeout 必须是整数")
+        if self.timeout <= 0 or self.timeout > 300:
+            raise StorageConfigError(
+                f"timeout 必须在 1-300 秒之间，当前为 {self.timeout}"
+            )
+
         if not self.enabled:
             return
 
@@ -75,14 +94,9 @@ class StorageConfig:
                 hint="请在管理后台补全后再启用上传",
             )
 
-        if not str(self.endpoint).startswith(("http://", "https://")):
+        if not self.endpoint.startswith(("http://", "https://")):
             raise StorageConfigError(
                 f"endpoint 必须以 http:// 或 https:// 开头：{self.endpoint}"
-            )
-
-        if self.timeout <= 0 or self.timeout > 300:
-            raise StorageConfigError(
-                f"timeout 必须在 1-300 秒之间，当前为 {self.timeout}"
             )
 
     def public_dict(self) -> Dict[str, Any]:
@@ -113,8 +127,12 @@ class SchedulerConfig:
     max_retries: int = 3
 
     def validate(self) -> None:
-        if not self.enabled:
-            return
+        if not isinstance(self.enabled, bool):
+            raise StorageConfigError("scheduler.enabled 必须是布尔值")
+        for name in ("interval_minutes", "batch_size", "max_retries"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise StorageConfigError(f"scheduler.{name} 必须是整数")
         if self.interval_minutes < 1:
             raise StorageConfigError(
                 f"interval_minutes 必须 >= 1，当前为 {self.interval_minutes}"
@@ -158,6 +176,16 @@ class UiPreferences:
     window_geometry: str = ""
 
     def validate(self) -> None:
+        for name in ("preset", "fit_mode", "bitmap_format", "site_asset_set", "window_geometry"):
+            if not isinstance(getattr(self, name), str):
+                raise StorageConfigError(f"ui.{name} 必须是字符串")
+        for name in ("trim", "site_assets"):
+            if not isinstance(getattr(self, name), bool):
+                raise StorageConfigError(f"ui.{name} 必须是布尔值")
+        for name in ("padding", "trim_margin"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise StorageConfigError(f"ui.{name} 必须是数字")
         if self.fit_mode and self.fit_mode not in ("cover", "contain", "maskable", "stretch"):
             raise StorageConfigError(f"未知的适配模式：{self.fit_mode}")
         if not (0.0 <= self.padding <= 0.6):
@@ -168,8 +196,17 @@ class UiPreferences:
             raise StorageConfigError(f"未知的 ICO 帧格式：{self.bitmap_format}")
         if self.site_asset_set not in ("full", "minimal"):
             raise StorageConfigError(f"未知的站点物料包档位：{self.site_asset_set}")
+        if not isinstance(self.sizes, list):
+            raise StorageConfigError("ui.sizes 必须是数组")
         if len(self.sizes) > 32:
             raise StorageConfigError("勾选的尺寸过多，配置可能已损坏")
+        if any(
+            not isinstance(size, str)
+            or not size.isdigit()
+            or not 1 <= int(size) <= 256
+            for size in self.sizes
+        ):
+            raise StorageConfigError("ui.sizes 包含非法尺寸条目")
 
 
 @dataclass
@@ -189,6 +226,20 @@ class AppConfig:
     access_log: bool = True
 
     def validate(self) -> None:
+        if not isinstance(self.storage, StorageConfig):
+            raise StorageConfigError("storage 必须是对象")
+        if not isinstance(self.scheduler, SchedulerConfig):
+            raise StorageConfigError("scheduler 必须是对象")
+        if not isinstance(self.ui, UiPreferences):
+            raise StorageConfigError("ui 必须是对象")
+        if not isinstance(self.output_dir, str):
+            raise StorageConfigError("output_dir 必须是字符串")
+        if not isinstance(self.host, str):
+            raise StorageConfigError("host 必须是字符串")
+        if isinstance(self.port, bool) or not isinstance(self.port, int):
+            raise StorageConfigError("port 必须是整数")
+        if not isinstance(self.access_log, bool):
+            raise StorageConfigError("access_log 必须是布尔值")
         self.storage.validate()
         self.scheduler.validate()
         self.ui.validate()
@@ -254,18 +305,53 @@ def _secure_write(path: Path, content: str) -> None:
         raise
 
 
-def _coerce(raw: Any, target_type: Any) -> Any:
-    """把 JSON 值转换为声明类型，失败时返回原值交由后续校验拦截。"""
+def _coerce(raw: Any, target_type: Any, default: Any) -> Any:
+    """把可安全转换的 JSON/环境变量值转换为声明类型。
+
+    无法转换或语义不明确的值返回 ``default``，绝不把坏值重新注入配置。
+    日志只记录字段名，不记录字段值，避免泄露凭据。
+    """
+    if target_type is list:
+        return raw if isinstance(raw, list) else default
+    if raw is None or isinstance(raw, (dict, list, tuple)):
+        return default
     try:
-        if target_type is bool and isinstance(raw, str):
-            return raw.strip().lower() in ("1", "true", "yes", "on")
+        if target_type is bool:
+            if isinstance(raw, bool):
+                return raw
+            if isinstance(raw, str):
+                text = raw.strip().lower()
+                if text in ("1", "true", "yes", "on"):
+                    return True
+                if text in ("0", "false", "no", "off"):
+                    return False
+                return default
+            if isinstance(raw, int) and raw in (0, 1):
+                return bool(raw)
+            return default
+        if target_type is int:
+            if isinstance(raw, bool):
+                return default
+            if isinstance(raw, float) and not raw.is_integer():
+                return default
+            return int(raw)
+        if target_type is float:
+            if isinstance(raw, bool):
+                return default
+            value = float(raw)
+            return value if math.isfinite(value) else default
+        if target_type is str:
+            return raw if isinstance(raw, str) else default
         return target_type(raw)
     except (TypeError, ValueError):
-        return raw
+        return default
 
 
 def _build_dataclass(cls: Any, data: Dict[str, Any]) -> Any:
     """按 dataclass 字段类型递归构造，忽略未知字段。"""
+    if not isinstance(data, dict):
+        raise ValueError(f"{cls.__name__} 配置必须是对象")
+    defaults = cls()
     kwargs: Dict[str, Any] = {}
     type_map = {f.name: f.type for f in fields(cls)}
     for name, ftype in type_map.items():
@@ -273,21 +359,29 @@ def _build_dataclass(cls: Any, data: Dict[str, Any]) -> Any:
             continue
         value = data[name]
         # 处理嵌套 dataclass（storage / scheduler / ui）
-        if isinstance(ftype, str) and ftype in ("StorageConfig", "SchedulerConfig", "UiPreferences") and isinstance(value, dict):
+        if isinstance(ftype, str) and ftype in ("StorageConfig", "SchedulerConfig", "UiPreferences"):
             nested = {
                 "StorageConfig": StorageConfig,
                 "SchedulerConfig": SchedulerConfig,
                 "UiPreferences": UiPreferences,
             }[ftype]
-            kwargs[name] = _build_dataclass(nested, value)
+            kwargs[name] = (
+                _build_dataclass(nested, value)
+                if isinstance(value, dict)
+                else getattr(defaults, name)
+            )
         else:
             real_type = {
-                "str": str, "int": int, "bool": bool,
+                "str": str, "int": int, "float": float, "bool": bool, "list": list,
                 "StorageConfig": StorageConfig,
                 "SchedulerConfig": SchedulerConfig,
                 "UiPreferences": UiPreferences,
             }.get(ftype if isinstance(ftype, str) else "", None)
-            kwargs[name] = _coerce(value, real_type) if real_type else value
+            kwargs[name] = (
+                _coerce(value, real_type, getattr(defaults, name))
+                if real_type
+                else value
+            )
     return cls(**kwargs)
 
 
@@ -333,25 +427,110 @@ def _apply_env_overrides(config: AppConfig) -> AppConfig:
                                                   "_secret_key", "_prefix", "_path_style",
                                                   "_use_ssl", "_timeout"):
             target_attr, target_cast = storage_map.get(attr, (attr, caster))
-            setattr(config.storage, target_attr, _coerce(raw, target_cast))
+            target = config.storage
         elif attr in scheduler_map:
             target_attr, target_cast = scheduler_map[attr]
-            setattr(config.scheduler, target_attr, _coerce(raw, target_cast))
+            target = config.scheduler
         else:
-            setattr(config, attr, _coerce(raw, caster))
+            target_attr, target_cast = attr, caster
+            target = config
+        current = getattr(target, target_attr)
+        setattr(target, target_attr, _coerce(raw, target_cast, current))
 
+    return config
+
+
+def _default_config() -> AppConfig:
+    """返回安全的默认配置（上传与调度均关闭）。"""
+    return AppConfig(output_dir=_default_output_dir())
+
+
+def _normalize_ui_sizes(raw: Any) -> list[str]:
+    """把持久化的尺寸偏好归一化为去重后的合法字符串列表。"""
+    if not isinstance(raw, list):
+        return []
+    normalized: list[str] = []
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            value = item
+        elif isinstance(item, str) and item.strip().isdigit():
+            value = int(item.strip())
+        else:
+            continue
+        if not 1 <= value <= 256:
+            continue
+        text = str(value)
+        if text not in normalized:
+            normalized.append(text)
+        if len(normalized) >= 32:
+            break
+    return normalized
+
+
+def _normalize_loaded_config(config: AppConfig) -> AppConfig:
+    """校验并归一化加载结果，确保调用方始终拿到完整类型契约。"""
+    defaults = _default_config()
+
+    if (
+        isinstance(config.port, bool)
+        or not isinstance(config.port, int)
+        or not 0 < config.port < 65536
+    ):
+        LOGGER.warning("配置字段 port 非法，已回退默认值")
+        config.port = defaults.port
+    if (
+        isinstance(config.storage.timeout, bool)
+        or not isinstance(config.storage.timeout, int)
+        or not 1 <= config.storage.timeout <= 300
+    ):
+        LOGGER.warning("配置字段 storage.timeout 非法，已回退默认值")
+        config.storage.timeout = defaults.storage.timeout
+
+    if config.storage.enabled:
+        try:
+            config.storage.validate()
+        except StorageConfigError:
+            # 上传属于显式授权行为；配置损坏时宁可关闭，也不能误发数据。
+            config.storage.enabled = False
+            LOGGER.warning("对象存储配置无效，已禁用上传")
+    try:
+        config.storage.validate()
+    except StorageConfigError:
+        config.storage = defaults.storage
+
+    try:
+        config.scheduler.validate()
+    except StorageConfigError:
+        LOGGER.warning("配置 section scheduler 非法，已回退默认值")
+        config.scheduler = defaults.scheduler
+
+    config.ui.sizes = _normalize_ui_sizes(config.ui.sizes)
+    try:
+        config.ui.validate()
+    except StorageConfigError:
+        LOGGER.warning("配置 section ui 非法，已回退默认值")
+        config.ui = defaults.ui
+
+    try:
+        config.validate()
+    except StorageConfigError:
+        LOGGER.warning("配置校验失败，已改用默认配置")
+        return defaults
     return config
 
 
 def load_config(path: Optional[Path] = None) -> AppConfig:
     """加载配置：文件 -> 环境变量 -> 默认值。
 
-    配置文件不存在时自动创建默认配置，保证首次启动即可用。
+    配置文件不存在时自动创建默认配置，保证首次启动即可用。加载过程只做
+    内存归一化，不改写用户文件；非法类型、枚举或范围回退到安全默认值。
     """
     cfg_path = Path(path) if path else default_config_path()
 
     if not cfg_path.exists():
-        config = AppConfig(output_dir=_default_output_dir())
+        config = _default_config()
         # 默认关闭上传与定时任务，遵循最小权限原则
         try:
             save_config(config, cfg_path)
@@ -368,13 +547,13 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
         except (OSError, ValueError) as exc:
             # 配置损坏不能导致程序无法启动
             LOGGER.error("配置文件解析失败，改用默认配置：%s", exc)
-            config = AppConfig(output_dir=_default_output_dir())
+            config = _default_config()
         else:
             if not config.output_dir:
                 config.output_dir = _default_output_dir()
 
     _apply_env_overrides(config)
-    return config
+    return _normalize_loaded_config(config)
 
 
 def save_config(config: AppConfig, path: Optional[Path] = None) -> Path:

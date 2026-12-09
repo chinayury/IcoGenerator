@@ -93,6 +93,7 @@ jobs:
           python - <<'PY'
           import io
           import json
+          import os
           import subprocess
           import sys
           import tempfile
@@ -398,6 +399,117 @@ jobs:
               assert server.config.storage.region == "us-east-1"
               assert server.config.scheduler.interval_minutes == 45
               assert server.config_path == config_path.resolve()
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              config_path = root / "normalize-config.json"
+
+              valid = AppConfig(output_dir=str(root / "store"))
+              valid.port = 9000
+              valid.scheduler.interval_minutes = 45
+              valid.ui.padding = 0.2
+              valid.ui.sizes = ["16", "32"]
+              save_config(valid, config_path)
+              assert load_config(config_path) == valid
+
+              config_path.write_text(json.dumps({
+                  "port": "9001",
+                  "scheduler": {"enabled": "false", "interval_minutes": "46"},
+                  "ui": {"padding": "0.2", "trim": "yes", "sizes": [16, "32", "16"]},
+              }), encoding="utf-8")
+              coerced = load_config(config_path)
+              assert coerced.port == 9001
+              assert coerced.scheduler.enabled is False
+              assert coerced.scheduler.interval_minutes == 46
+              assert coerced.ui.padding == 0.2
+              assert coerced.ui.trim is True
+              assert coerced.ui.sizes == ["16", "32"]
+
+              for section in ("storage", "scheduler", "ui"):
+                  for value in (None, "false", 1, []):
+                      config_path.write_text(json.dumps({section: value}), encoding="utf-8")
+                      loaded = load_config(config_path)
+                      assert isinstance(getattr(loaded, section), type(getattr(valid, section)))
+                      loaded.validate()
+                      if section == "scheduler":
+                          assert loaded.scheduler.enabled is False
+
+              config_path.write_text(json.dumps({
+                  "port": True,
+                  "scheduler": {"enabled": True, "interval_minutes": "oops"},
+                  "storage": {"timeout": "oops"},
+                  "ui": {"padding": {}, "sizes": 1},
+              }), encoding="utf-8")
+              invalid_scalars = load_config(config_path)
+              assert invalid_scalars.port == 8765
+              assert invalid_scalars.scheduler.interval_minutes == 30
+              assert invalid_scalars.storage.timeout == 30
+              assert invalid_scalars.ui.padding == 0.0
+              assert invalid_scalars.ui.sizes == []
+
+              config_path.write_text(json.dumps({
+                  "port": 70000,
+                  "storage": {"timeout": 301},
+                  "scheduler": {"interval_minutes": 0, "batch_size": 1001, "max_retries": -1},
+                  "ui": {
+                      "fit_mode": "bad", "bitmap_format": "bad", "site_asset_set": "bad",
+                      "padding": float("nan"), "trim_margin": float("inf"),
+                  },
+              }), encoding="utf-8")
+              invalid_ranges = load_config(config_path)
+              assert invalid_ranges.port == 8765
+              assert invalid_ranges.storage.timeout == 30
+              assert invalid_ranges.scheduler == AppConfig().scheduler
+              assert invalid_ranges.ui == AppConfig().ui
+
+              config_path.write_text(json.dumps({
+                  "ui": {"sizes": [16, "32", {}, -1, 999, "16", "256"]},
+              }), encoding="utf-8")
+              assert load_config(config_path).ui.sizes == ["16", "32", "256"]
+
+              config_path.write_text(json.dumps({
+                  "port": 9000,
+                  "scheduler": {"enabled": False, "interval_minutes": 45},
+                  "storage": {"enabled": False, "timeout": 12},
+              }), encoding="utf-8")
+              with patch.dict(os.environ, {
+                  "ICOGEN_PORT": "oops",
+                  "ICOGEN_SCHEDULER_INTERVAL": "oops",
+                  "ICOGEN_TIMEOUT": "oops",
+              }):
+                  preserved = load_config(config_path)
+              assert preserved.port == 9000
+              assert preserved.scheduler.interval_minutes == 45
+              assert preserved.storage.timeout == 12
+              with patch.dict(os.environ, {
+                  "ICOGEN_PORT": "9001",
+                  "ICOGEN_SCHEDULER_INTERVAL": "46",
+                  "ICOGEN_TIMEOUT": "13",
+              }):
+                  overridden = load_config(config_path)
+              assert overridden.port == 9001
+              assert overridden.scheduler.interval_minutes == 46
+              assert overridden.storage.timeout == 13
+
+              config_path.write_text(json.dumps({
+                  "storage": {
+                      "enabled": True, "endpoint": "not-a-url", "bucket": "bucket",
+                      "access_key": "access", "secret_key": "secret",
+                  },
+                  "scheduler": "false",
+              }), encoding="utf-8")
+              before = config_path.read_bytes()
+              before_mtime = config_path.stat().st_mtime_ns
+              fail_closed = load_config(config_path)
+              assert fail_closed.storage.enabled is False
+              assert fail_closed.storage.access_key == "access"
+              assert fail_closed.storage.secret_key == "secret"
+              assert fail_closed.scheduler.enabled is False
+              assert config_path.read_bytes() == before
+              assert config_path.stat().st_mtime_ns == before_mtime
+              fail_closed_queue = UploadQueue(LocalStore(root / "fail-closed"), fail_closed)
+              assert fail_closed_queue.start() is False
+              fail_closed.validate()
           print("robustness regressions passed")
           PY
 
