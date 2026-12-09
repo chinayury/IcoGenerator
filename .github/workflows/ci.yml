@@ -463,7 +463,7 @@ jobs:
               assert invalid_ranges.ui == AppConfig().ui
 
               config_path.write_text(json.dumps({
-                  "ui": {"sizes": [16, "32", {}, -1, 999, "16", "256"]},
+                  "ui": {"sizes": [16, "32", {}, -1, 999, "16", "256", "9" * 5000]},
               }), encoding="utf-8")
               assert load_config(config_path).ui.sizes == ["16", "32", "256"]
 

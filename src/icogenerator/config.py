@@ -203,6 +203,7 @@ class UiPreferences:
         if any(
             not isinstance(size, str)
             or not size.isdigit()
+            or len(size) > 3
             or not 1 <= int(size) <= 256
             for size in self.sizes
         ):
@@ -456,7 +457,10 @@ def _normalize_ui_sizes(raw: Any) -> list[str]:
         if isinstance(item, int):
             value = item
         elif isinstance(item, str) and item.strip().isdigit():
-            value = int(item.strip())
+            try:
+                value = int(item.strip())
+            except ValueError:
+                continue
         else:
             continue
         if not 1 <= value <= 256:
