@@ -134,8 +134,41 @@ class ArtifactRecord:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ArtifactRecord":
-        known = {f for f in cls.__dataclass_fields__}  # noqa: SLF001 - dataclass 内部约定
-        return cls(**{k: v for k, v in data.items() if k in known})
+        """从索引字典构造记录，非法输入统一抛 ``ValueError``。"""
+        if not isinstance(data, dict):
+            raise ValueError("元数据记录必须是对象")
+        required = ("artifact_id", "filename", "size", "sha256", "created_at")
+        missing = [name for name in required if name not in data]
+        if missing:
+            raise ValueError("元数据记录缺少必填字段：" + "、".join(missing))
+
+        known = set(cls.__dataclass_fields__)  # noqa: SLF001 - dataclass 内部约定
+        kwargs = {key: value for key, value in data.items() if key in known}
+        for name in ("artifact_id", "filename", "sha256", "created_at"):
+            if not isinstance(kwargs[name], str):
+                raise ValueError(f"元数据字段 {name} 必须是字符串")
+        if (
+            isinstance(kwargs["size"], bool)
+            or not isinstance(kwargs["size"], int)
+            or kwargs["size"] < 0
+        ):
+            raise ValueError("元数据字段 size 必须是非负整数")
+
+        for name in ("source_name", "fit_mode", "upload_status", "last_error", "uploaded_at", "object_key"):
+            if name in kwargs and not isinstance(kwargs[name], str):
+                raise ValueError(f"元数据字段 {name} 必须是字符串")
+        if "sizes" in kwargs and (
+            not isinstance(kwargs["sizes"], list)
+            or any(not isinstance(size, str) for size in kwargs["sizes"])
+        ):
+            raise ValueError("元数据字段 sizes 必须是字符串数组")
+        if "upload_attempts" in kwargs and (
+            isinstance(kwargs["upload_attempts"], bool)
+            or not isinstance(kwargs["upload_attempts"], int)
+            or kwargs["upload_attempts"] < 0
+        ):
+            raise ValueError("元数据字段 upload_attempts 必须是非负整数")
+        return cls(**kwargs)
 
 
 class LocalStore:
@@ -195,7 +228,17 @@ class LocalStore:
             data = json.loads(raw) if raw.strip() else []
             if not isinstance(data, list):
                 raise ValueError("元数据格式错误")
-            return [ArtifactRecord.from_dict(item) for item in data if isinstance(item, dict)]
+            records: List[ArtifactRecord] = []
+            invalid = 0
+            for item in data:
+                try:
+                    records.append(ArtifactRecord.from_dict(item))
+                except (TypeError, ValueError) as exc:
+                    invalid += 1
+                    LOGGER.warning("跳过畸形元数据记录：%s", exc)
+            if invalid:
+                LOGGER.warning("元数据索引包含 %d 条非法记录，已跳过", invalid)
+            return records
         except (OSError, ValueError) as exc:
             # 元数据损坏不应阻断使用：备份后重建
             LOGGER.error("元数据损坏，已备份并重建：%s", exc)

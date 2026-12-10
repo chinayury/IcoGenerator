@@ -113,7 +113,7 @@ jobs:
           from icogenerator.core.quality import _audit_frame, quality_hints, visibility_hints
           from icogenerator.queue import UploadQueue
           from icogenerator.server import IcoGenHandler, IcoGenServer
-          from icogenerator.storage import LocalStore
+          from icogenerator.storage import ArtifactRecord, LocalStore
 
           result = subprocess.run(
               ["icogen", "convert", "missing.png", "--dry-run", "-s", "16,bad"],
@@ -256,6 +256,85 @@ jobs:
               with ThreadPoolExecutor(max_workers=8) as pool:
                   list(pool.map(save, range(80)))
               assert store.stats()["count"] == 80, store.stats()
+
+              valid_record = ArtifactRecord(
+                  artifact_id="valid", filename="valid.ico", size=0,
+                  sha256="digest", created_at="2026-12-11T00:00:00+00:00",
+              )
+              assert ArtifactRecord.from_dict(valid_record.to_dict()) == valid_record
+              minimal = {
+                  "artifact_id": "minimal", "filename": "minimal.ico", "size": 0,
+                  "sha256": "digest", "created_at": "2026-12-11T00:00:00+00:00",
+              }
+              parsed = ArtifactRecord.from_dict(minimal)
+              assert parsed.upload_attempts == 0 and parsed.sizes == []
+              assert ArtifactRecord.from_dict({**minimal, "unknown": "ignored"}) == parsed
+              for field in ("artifact_id", "filename", "size", "sha256", "created_at"):
+                  invalid = dict(minimal)
+                  del invalid[field]
+                  try:
+                      ArtifactRecord.from_dict(invalid)
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError(f"missing field accepted: {field}")
+              for field, value in [
+                  ("artifact_id", None), ("filename", 1), ("size", True), ("size", -1),
+                  ("sha256", []), ("created_at", None), ("source_name", 1),
+                  ("fit_mode", None), ("sizes", "16"), ("sizes", [16]),
+                  ("upload_status", 1), ("upload_attempts", True),
+                  ("upload_attempts", -1), ("last_error", []), ("uploaded_at", 1),
+                  ("object_key", None),
+              ]:
+                  try:
+                      ArtifactRecord.from_dict({**minimal, field: value})
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError(f"invalid field accepted: {field}={value!r}")
+              try:
+                  ArtifactRecord.from_dict([])
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("non-object record accepted")
+
+              mixed_store = LocalStore(root / "mixed-index")
+              first = ArtifactRecord(
+                  artifact_id="first", filename="first.ico", size=1,
+                  sha256="one", created_at="2026-12-11T00:00:00+00:00",
+              )
+              second = ArtifactRecord(
+                  artifact_id="second", filename="second.ico", size=2,
+                  sha256="two", created_at="2026-12-11T00:00:01+00:00",
+              )
+              mixed_store.index_path.write_text(json.dumps([
+                  {"artifact_id": "broken"}, first.to_dict(), 7,
+                  {**second.to_dict(), "size": "2"}, second.to_dict(),
+              ]), encoding="utf-8")
+              before = mixed_store.index_path.read_bytes()
+              before_mtime = mixed_store.index_path.stat().st_mtime_ns
+              assert [r.artifact_id for r in mixed_store._read_index()] == ["first", "second"]
+              assert mixed_store.stats()["count"] == 2
+              assert mixed_store.index_path.read_bytes() == before
+              assert mixed_store.index_path.stat().st_mtime_ns == before_mtime
+
+              added = mixed_store.save_bytes(b"new", "new.ico")
+              assert mixed_store.stats()["count"] == 3
+              assert mixed_store.get_artifact(first.artifact_id) is not None
+              assert mixed_store.get_artifact(added.artifact_id) is not None
+              assert mixed_store.update_status(first.artifact_id, upload_status="uploaded") is not None
+              assert len(mixed_store.pending_artifacts()) == 2
+              assert mixed_store.prune(keep_last=1, dry_run=True)["removed_entries"] == 2
+              assert mixed_store.delete_artifact(second.artifact_id).artifact_id == "second"
+              assert mixed_store.get_artifact(second.artifact_id) is None
+              assert all(ArtifactRecord.from_dict(item) for item in json.loads(mixed_store.index_path.read_text(encoding="utf-8")))
+
+              corrupt_store = LocalStore(root / "corrupt-index")
+              corrupt_store.index_path.write_text("{bad", encoding="utf-8")
+              assert corrupt_store._read_index() == []
+              corrupt_store.index_path.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
+              assert corrupt_store._read_index() == []
 
               config = AppConfig()
               config.scheduler.enabled = False
