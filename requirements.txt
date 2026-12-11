@@ -12,7 +12,7 @@ tkinterdnd2>=0.4.2 ; platform_system == "Windows" or platform_system == "Linux"
 
 # ---- 可选：桌面版现代主题 ----
 # 提供 arc / adapta 等主题；不安装时回退到内置 clam 主题，功能不受影响。
-ttkthemes>=3.2.2
+ttkthemes>=3.3.0
 
 # ---- 可选：SVG 输入 ----
 # 需要系统 Cairo 库（Windows 需额外安装 GTK 运行时，macOS: brew install cairo，
