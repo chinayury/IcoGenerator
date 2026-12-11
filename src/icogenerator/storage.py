@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from .core.errors import StorageError, StorageQuotaError
 
@@ -99,6 +99,70 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_EXPORT_SIGNATURES: Dict[str, tuple[bytes, ...]] = {
+    "ico": (b"\x00\x00\x01\x00",),
+    "zip": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+}
+
+
+def validate_export_target(
+    path: Path | str,
+    *,
+    kind: Literal["ico", "zip"],
+    source_paths: Sequence[Path | str] = (),
+) -> Path:
+    """校验显式导出目标，拒绝覆盖源文件或错误类型文件。"""
+    signatures = _EXPORT_SIGNATURES.get(kind)
+    if signatures is None:
+        raise StorageError(f"不支持的导出类型：{kind}")
+
+    target = Path(path).expanduser().absolute()
+    target_resolved = target.resolve(strict=False)
+    for source in source_paths:
+        source_path = Path(source).expanduser().resolve(strict=False)
+        if source_path == target_resolved:
+            raise StorageError("源文件与目标文件相同，拒绝覆盖源文件")
+        if source_path.exists() and target.exists():
+            try:
+                same = os.path.samefile(source_path, target)
+            except OSError as exc:
+                raise StorageError("无法比较源文件与目标路径，已拒绝导出") from exc
+            if same:
+                raise StorageError("源文件与目标文件相同，拒绝覆盖源文件")
+
+    if target.exists():
+        if not target.is_file():
+            raise StorageError("导出目标是目录或非普通文件")
+        try:
+            with target.open("rb") as handle:
+                signature = handle.read(4)
+        except OSError as exc:
+            raise StorageError(f"无法读取导出目标：{target.name}（{exc}）") from exc
+        if signature not in signatures:
+            label = "ICO" if kind == "ico" else "ZIP"
+            raise StorageError(
+                f"目标文件不是有效的 {label}，拒绝覆盖",
+                hint="请选择新的文件名，或确认目标文件类型正确",
+            )
+    return target
+
+
+def atomic_write_export(
+    path: Path | str,
+    data: bytes,
+    *,
+    kind: Literal["ico", "zip"],
+    source_paths: Sequence[Path | str] = (),
+) -> None:
+    """校验目标后原子写入显式导出文件。"""
+    target = validate_export_target(path, kind=kind, source_paths=source_paths)
+    signatures = _EXPORT_SIGNATURES[kind]
+    if data[:4] not in signatures:
+        label = "ICO" if kind == "ico" else "ZIP"
+        raise StorageError(f"待写入数据不是有效的 {label}")
+    _atomic_write_bytes(target, data)
 
 
 def _synchronized(method):

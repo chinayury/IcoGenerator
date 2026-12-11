@@ -20,13 +20,13 @@ from zipfile import ZipFile
 from PIL import Image, ImageChops
 from icogenerator.config import AppConfig, SecurityConfig, load_config, save_config
 from icogenerator.core.assets import build_site_assets, build_zip_bytes, merge_manifest
-from icogenerator.core.errors import IcogenError, ImageTooLargeError, StorageConfigError, StorageQuotaError
+from icogenerator.core.errors import IcogenError, ImageTooLargeError, StorageConfigError, StorageError, StorageQuotaError
 from icogenerator.core.icons import build_ico, build_ico_bundle, build_ico_from_frames, read_ico_sizes
 from icogenerator.core.imaging import decode_image, normalize_to_square, rasterize_svg, resize_for_ico, trim_alpha_border
 from icogenerator.core.quality import _audit_frame, quality_hints, visibility_hints
 from icogenerator.queue import UploadQueue
 from icogenerator.server import IcoGenHandler, IcoGenServer, _is_loopback_host, _parse_bool_field
-from icogenerator.storage import ArtifactRecord, LocalStore
+from icogenerator.storage import ArtifactRecord, LocalStore, atomic_write_export, validate_export_target
 
 result = subprocess.run(
     [sys.executable, "-m", "icogenerator.cli", "convert", "missing.png", "--dry-run", "-s", "16,bad"],
@@ -563,6 +563,157 @@ with tempfile.TemporaryDirectory() as tmp:
     else:
         raise AssertionError("storage byte quota was not enforced")
     assert byte_store.stats()["count"] == 1
+
+# Explicit exports are atomic, type-safe, and cannot overwrite their source.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    ico_magic = b"\x00\x00\x01\x00"
+    zip_magics = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+    ico_target = root / "nested" / "export.ico"
+    atomic_write_export(ico_target, ico_magic + b"first", kind="ico")
+    assert ico_target.read_bytes() == ico_magic + b"first"
+    atomic_write_export(ico_target, ico_magic + b"second", kind="ico")
+    assert ico_target.read_bytes() == ico_magic + b"second"
+
+    for index, magic in enumerate(zip_magics):
+        zip_target = root / f"export-{index}.zip"
+        zip_target.write_bytes(magic + b"old")
+        atomic_write_export(zip_target, magic + b"new", kind="zip")
+        assert zip_target.read_bytes() == magic + b"new"
+
+    for kind, existing in (
+        ("ico", b"\x89PNG\r\n\x1a\nrest"),
+        ("ico", b"PK\x03\x04zip"),
+        ("ico", b"plain text"),
+        ("ico", b""),
+        ("ico", b"\x00\x00"),
+        ("zip", ico_magic + b"ico"),
+        ("zip", b"plain text"),
+        ("zip", b""),
+    ):
+        target = root / f"wrong-{kind}.bin"
+        target.write_bytes(existing)
+        before = target.read_bytes()
+        before_mtime = target.stat().st_mtime_ns
+        try:
+            atomic_write_export(target, (ico_magic if kind == "ico" else zip_magics[0]) + b"new", kind=kind)
+        except StorageError:
+            pass
+        else:
+            raise AssertionError(f"wrong target signature accepted: {kind} {existing!r}")
+        assert target.read_bytes() == before
+        assert target.stat().st_mtime_ns == before_mtime
+
+    source = root / "source.ico"
+    source.write_bytes(ico_magic + b"source")
+    for target in (source, root / "nested" / ".." / "source.ico"):
+        try:
+            atomic_write_export(target, ico_magic + b"new", kind="ico", source_paths=[source])
+        except StorageError:
+            pass
+        else:
+            raise AssertionError("source-equals-target export was accepted")
+    assert source.read_bytes() == ico_magic + b"source"
+
+    try:
+        link = root / "source-link.ico"
+        link.symlink_to(source)
+    except OSError:
+        link = None
+    if link is not None:
+        try:
+            atomic_write_export(link, ico_magic + b"new", kind="ico", source_paths=[source])
+        except StorageError:
+            pass
+        else:
+            raise AssertionError("symlink source-equals-target export was accepted")
+
+        underlying = root / "underlying.ico"
+        underlying.write_bytes(ico_magic + b"underlying")
+        export_link = root / "export-link.ico"
+        try:
+            export_link.symlink_to(underlying)
+        except OSError:
+            export_link = None
+        if export_link is not None:
+            atomic_write_export(export_link, ico_magic + b"replacement", kind="ico")
+            assert export_link.read_bytes() == ico_magic + b"replacement"
+            assert underlying.read_bytes() == ico_magic + b"underlying"
+
+    try:
+        atomic_write_export(root, ico_magic + b"new", kind="ico")
+    except StorageError:
+        pass
+    else:
+        raise AssertionError("directory export target was accepted")
+
+    old_target = root / "old.ico"
+    old_target.write_bytes(ico_magic + b"old")
+    with patch("icogenerator.storage.os.replace", side_effect=OSError("replace failed")):
+        try:
+            atomic_write_export(old_target, ico_magic + b"new", kind="ico")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("replace failure was not propagated")
+    assert old_target.read_bytes() == ico_magic + b"old"
+    assert not list(root.glob(".tmp-*.part"))
+
+    invalid_target = root / "invalid.ico"
+    try:
+        atomic_write_export(invalid_target, b"not an ico", kind="ico")
+    except StorageError:
+        pass
+    else:
+        raise AssertionError("invalid outgoing ICO was accepted")
+    assert not invalid_target.exists()
+
+    cli_source = root / "cli-source.ico"
+    Image.new("RGBA", (32, 32), (1, 2, 3, 255)).save(cli_source, format="ICO")
+    cli_before = cli_source.read_bytes()
+    cli_config = root / "cli-config.json"
+    cli_output = root / "cli-output"
+    cli_config.write_text(json.dumps({"output_dir": str(cli_output)}), encoding="utf-8")
+    cli_env = os.environ.copy()
+    result = subprocess.run(
+        [sys.executable, "-m", "icogenerator.cli", "--config", str(cli_config),
+         "convert", str(cli_source), "-o", str(cli_source), "-s", "16,32"],
+        cwd=Path(__file__).resolve().parents[1], env=cli_env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", timeout=60,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "源文件与目标文件相同" in result.stdout and "Traceback" not in result.stdout, result.stdout
+    assert cli_source.read_bytes() == cli_before
+    assert not (cli_output / ".icogen" / "index.json").exists()
+
+    fake_target = root / "fake.ico"
+    fake_target.write_bytes(b"\x89PNG\r\n\x1a\nnot an ico")
+    result = subprocess.run(
+        [sys.executable, "-m", "icogenerator.cli", "--config", str(cli_config),
+         "convert", str(cli_source), "-o", str(fake_target), "-s", "16,32"],
+        cwd=Path(__file__).resolve().parents[1], env=cli_env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", timeout=60,
+    )
+    assert result.returncode == 1 and "不是有效的 ICO" in result.stdout, result.stdout
+    assert fake_target.read_bytes() == b"\x89PNG\r\n\x1a\nnot an ico"
+
+    frames_dir = root / "frames"
+    frames_dir.mkdir()
+    for size in (16, 32):
+        Image.new("RGBA", (size, size), (size, 0, 0, 255)).save(frames_dir / f"{size}.png")
+    composed = root / "composed.ico"
+    result = subprocess.run(
+        [sys.executable, "-m", "icogenerator.cli", "--config", str(cli_config),
+         "compose", str(frames_dir), "-s", "16,32", "-o", str(composed)],
+        cwd=Path(__file__).resolve().parents[1], env=cli_env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout
+    assert read_ico_sizes(composed.read_bytes()) == [(16, 16), (32, 32)]
 
 # SVG preflight preserves aspect ratio while bounding the longest edge.
 svg_calls = []

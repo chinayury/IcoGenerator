@@ -63,7 +63,7 @@ from .core import (
 )
 from .core.errors import IcogenError
 from .core.imaging import normalize_to_square
-from .storage import LocalStore
+from .storage import LocalStore, atomic_write_export, validate_export_target
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1095,8 +1095,15 @@ class IcoGeneratorApp:
             return
 
         try:
+            validate_export_target(
+                path, kind="zip",
+                source_paths=(self.image_path,) if getattr(self, "image_path", None) else (),
+            )
             data = build_site_assets_from_snapshot(self._generation_snapshot)
-            Path(path).write_bytes(data)
+            atomic_write_export(
+                path, data, kind="zip",
+                source_paths=(self.image_path,) if getattr(self, "image_path", None) else (),
+            )
 
             record = self.store.save_bundle(data, base_name="site-assets")
             self._set_status(f"已保存物料包：{Path(path).name}（{len(data):,} 字节）")
@@ -1117,10 +1124,12 @@ class IcoGeneratorApp:
         if not path:
             return
         try:
-            Path(path).write_bytes(self.merged_ico)
+            source_paths = (self.image_path,) if getattr(self, "image_path", None) else ()
+            validate_export_target(path, kind="ico", source_paths=source_paths)
+            atomic_write_export(path, self.merged_ico, kind="ico", source_paths=source_paths)
             self._set_status(f"已保存：{Path(path).name}")
             LOGGER.info("保存合并 ICO -> %s (%d 字节)", path, len(self.merged_ico))
-        except OSError as exc:
+        except (IcogenError, OSError) as exc:
             LOGGER.warning("保存失败 %s：%s", path, exc)
             messagebox.showerror("保存失败", str(exc), parent=self.root)
 
@@ -1139,10 +1148,12 @@ class IcoGeneratorApp:
                 f"icon_{width}x{height}.ico": data
                 for (width, height), data in sorted(self.bundle.items())
             }
-            Path(path).write_bytes(build_zip_bytes(files))
+            source_paths = (self.image_path,) if getattr(self, "image_path", None) else ()
+            validate_export_target(path, kind="zip", source_paths=source_paths)
+            atomic_write_export(path, build_zip_bytes(files), kind="zip", source_paths=source_paths)
             self._set_status(f"已打包：{Path(path).name}（{len(self.bundle)} 个文件）")
             LOGGER.info("打包导出 -> %s (%d 个尺寸)", path, len(self.bundle))
-        except (OSError, ValueError) as exc:
+        except (IcogenError, OSError, ValueError) as exc:
             LOGGER.warning("打包失败 %s：%s", path, exc)
             messagebox.showerror("打包失败", str(exc), parent=self.root)
 

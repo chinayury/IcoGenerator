@@ -103,7 +103,7 @@ jobs:
           import tempfile
           import zipfile
           from pathlib import Path
-          from unittest.mock import patch
+          from unittest.mock import Mock, patch
 
           from PIL import Image
           from icogenerator.core.icons import build_ico
@@ -151,6 +151,28 @@ jobs:
               assert app._generation_snapshot is None
               assert app.merged_ico is None
               assert decode.call_args.args[0] == svg
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              target = root / "export.ico"
+              app = IcoGeneratorApp.__new__(IcoGeneratorApp)
+              app.image_path = str(root / "source.png")
+              app.merged_ico = b"\x00\x00\x01\x00merged"
+              app.bundle = {(16, 16): b"\x00\x00\x01\x00frame"}
+              app._generation_snapshot = snapshot
+              app._set_status = lambda *args, **kwargs: None
+              app.store = Mock()
+              app.store.save_bundle.return_value = Mock(filename="site-assets.zip")
+              with patch("icogenerator.desktop.filedialog.asksaveasfilename", return_value=str(target)), \
+                   patch("icogenerator.desktop.validate_export_target") as validate, \
+                   patch("icogenerator.desktop.atomic_write_export") as atomic:
+                  app.save_merged()
+                  app.save_bundle()
+                  with patch("icogenerator.desktop.build_site_assets_from_snapshot", return_value=b"PK\x03\x04zip"):
+                      app.save_site_assets()
+              assert [call.kwargs["kind"] for call in atomic.call_args_list] == ["ico", "zip", "zip"]
+              assert all(call.kwargs["source_paths"] == (app.image_path,) for call in atomic.call_args_list)
+              assert validate.call_count == 3
           print("desktop snapshot regressions passed")
           PY
 

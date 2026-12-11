@@ -44,7 +44,7 @@ from .core import (
 from .core.assets import normalize_asset_base_path
 from .core.errors import IcogenError
 from .core.imaging import open_image_file
-from .storage import LocalStore
+from .storage import LocalStore, atomic_write_export, validate_export_target
 
 LOGGER = logging.getLogger("icogenerator.cli")
 
@@ -286,6 +286,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 total_bytes += len(data)
                 continue
 
+            if explicit_target:
+                validate_export_target(explicit_target, kind="ico", source_paths=[path])
+
             assert store is not None
             record = store.save_bytes(
                 data,
@@ -318,8 +321,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     _print(f"  ↳ {png_record.filename} ({png_record.size:,} 字节)")
 
             if explicit_target:
-                explicit_target.parent.mkdir(parents=True, exist_ok=True)
-                explicit_target.write_bytes(data)
+                atomic_write_export(explicit_target, data, kind="ico", source_paths=[path])
                 _print(f"  ↳ 已按单文件语义保存到 {explicit_target}")
 
             if args.site_assets:
@@ -429,6 +431,8 @@ def cmd_compose(args: argparse.Namespace) -> int:
     )
     store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
     try:
+        if explicit_target:
+            validate_export_target(explicit_target, kind="ico", source_paths=files)
         record = store.save_bytes(
             data,
             filename="favicon.ico",
@@ -437,8 +441,7 @@ def cmd_compose(args: argparse.Namespace) -> int:
             sizes=[f"{w}x{h}" for w, h in produced],
         )
         if explicit_target:
-            explicit_target.parent.mkdir(parents=True, exist_ok=True)
-            explicit_target.write_bytes(data)
+            atomic_write_export(explicit_target, data, kind="ico", source_paths=files)
     except (IcogenError, OSError) as exc:
         _print(f"错误：保存合成 ICO 失败：{exc}", err=True)
         return 1
