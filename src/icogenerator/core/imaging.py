@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from typing import Optional, Sequence, Tuple
 
 from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
@@ -45,9 +46,6 @@ MAX_SOURCE_EDGE = 8192
 # 总像素上限。约 1.68 亿像素，与 Pillow 自身的保护阈值一致，
 # 用于在分配内存之前就拒绝「解压炸弹」。
 MAX_TOTAL_PIXELS = 178_956_970
-
-# GIF 动图最多取帧数，避免超大动图解码耗时过长。
-MAX_ANIMATION_FRAMES = 8
 
 # 常见文件头签名（magic bytes）表。识别失败时用它给出精确诊断：
 # 扩展名声称是受支持图片、但内容签名却是别的格式（如 ZIP / PDF），
@@ -88,7 +86,7 @@ _RESAMPLE = Image.Resampling.LANCZOS
 # PWA maskable 图标安全区比例：主体内容只占中心 80%，四周留出余量，
 # 使系统裁切成圆形/方形/水滴形时不会切掉关键元素（业界通行取值为 80%）。
 #
-# 注意两种定义的差异（docs/09 要点 4.3）：MDN 把安全区定义为「直径等于图标最小边
+# 注意两种定义的差异（docs/06 调研记录 4.3）：MDN 把安全区定义为「直径等于图标最小边
 # 80% 的圆」，而业界实践（如 pwa-asset-generator 默认四边各留 10%）取的是 80%
 # 正方形。边长 0.8 的正方形角点距中心约 0.566，超出安全圆的 0.4 半径，
 # 因此本默认值对「内容顶到自身四角」的图仍可能被圆形遮罩裁切。
@@ -193,6 +191,53 @@ def _validate_mode_and_size(image: Image.Image, *, source: str) -> None:
         )
 
 
+_SVG_ROOT_RE = re.compile(rb"<svg\b([^>]*)>", re.IGNORECASE | re.DOTALL)
+_SVG_ATTR_RE = re.compile(rb"([A-Za-z_:][\w:.-]*)\s*=\s*(['\"])(.*?)\2", re.DOTALL)
+_SVG_LENGTH_RE = re.compile(
+    r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(px|pt|pc|mm|cm|in)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _svg_length_px(value: str) -> Optional[float]:
+    """把常见 SVG 绝对长度转换为像素；百分比或无法解析时返回 None。"""
+    match = _SVG_LENGTH_RE.match(value)
+    if not match:
+        return None
+    number = float(match.group(1))
+    unit = (match.group(2) or "px").lower()
+    factors = {"px": 1.0, "pt": 96.0 / 72.0, "pc": 16.0,
+               "mm": 96.0 / 25.4, "cm": 96.0 / 2.54, "in": 96.0}
+    result = number * factors[unit]
+    return result if math.isfinite(result) and result > 0 else None
+
+
+def _svg_aspect_ratio(data: bytes) -> Optional[float]:
+    """从根节点 viewBox 或宽高属性读取固有宽高比。"""
+    root = _SVG_ROOT_RE.search(data[:65536])
+    if not root:
+        return None
+    attrs = {
+        match.group(1).decode("ascii", "ignore").lower(): match.group(3).decode("utf-8", "ignore")
+        for match in _SVG_ATTR_RE.finditer(root.group(1))
+    }
+    viewbox = attrs.get("viewbox")
+    if viewbox:
+        parts = re.split(r"[\s,]+", viewbox.strip())
+        if len(parts) == 4:
+            try:
+                width, height = float(parts[2]), float(parts[3])
+            except ValueError:
+                width = height = 0
+            if width > 0 and height > 0 and math.isfinite(width) and math.isfinite(height):
+                return width / height
+    width = _svg_length_px(attrs.get("width", ""))
+    height = _svg_length_px(attrs.get("height", ""))
+    if width and height:
+        return width / height
+    return None
+
+
 def rasterize_svg(data: bytes, size: int = SVG_RASTER_SIZE) -> Image.Image:
     """把 SVG 栅格化为位图，并保留其固有宽高比。
 
@@ -200,7 +245,7 @@ def rasterize_svg(data: bytes, size: int = SVG_RASTER_SIZE) -> Image.Image:
     强制成正方形，从而使 cover / contain / stretch 保持与位图一致的语义。
 
     SVG 是矢量格式，Pillow 不能直接解码；成熟同类项目（favigen、lupaxa、
-    profullstack 等）都以外部库栅格化后接入同一套流水线（docs/09 要点 4.1）。
+    profullstack 等）都以外部库栅格化后接入同一套流水线（docs/06 调研记录 4.1）。
 
     这里用 **可选依赖** cairosvg：装了就支持，没装就给出明确提示。
     不把 cairosvg 设为必需依赖，是为了守住「运行时仅依赖 Pillow」的既定约束——
@@ -216,6 +261,33 @@ def rasterize_svg(data: bytes, size: int = SVG_RASTER_SIZE) -> Image.Image:
     Raises:
         UnsupportedImageError: 未安装 cairosvg，或 SVG 内容无法解析。
     """
+    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= MAX_SOURCE_EDGE:
+        raise ImageTooLargeError(
+            f"SVG 栅格化尺寸必须在 1-{MAX_SOURCE_EDGE} 之间",
+            hint="请调整栅格化尺寸后重试",
+        )
+
+    ratio = _svg_aspect_ratio(data)
+    output_width = size
+    if ratio is not None:
+        if ratio >= 1:
+            output_height = size / ratio
+        else:
+            output_width = max(1, int(round(size * ratio)))
+            output_height = size
+        if (
+            output_width < 1
+            or output_height < 1
+            or output_width > MAX_SOURCE_EDGE
+            or output_height > MAX_SOURCE_EDGE
+            or output_width * output_height > MAX_TOTAL_PIXELS
+        ):
+            raise ImageTooLargeError(
+                "SVG 固有尺寸或宽高比会生成超大位图",
+                hint="请缩小 SVG 的 viewBox 或调整宽高比后重试",
+            )
+        output_width = max(1, int(round(output_width)))
+
     try:
         import cairosvg
     except ImportError as exc:
@@ -227,10 +299,19 @@ def rasterize_svg(data: bytes, size: int = SVG_RASTER_SIZE) -> Image.Image:
 
     try:
         png_bytes = cairosvg.svg2png(
-            bytestring=data, output_width=size
+            bytestring=data, output_width=output_width
         )
         image = Image.open(io.BytesIO(png_bytes))
+        _validate_mode_and_size(image, source="SVG")
         image.load()
+        _validate_mode_and_size(image, source="SVG")
+    except Image.DecompressionBombError as exc:
+        raise ImageTooLargeError(
+            f"SVG 栅格化触发 Pillow 安全上限：{exc}",
+            hint="请缩小 SVG 的 viewBox 或调整宽高比后重试",
+        ) from exc
+    except ImageTooLargeError:
+        raise
     except Exception as exc:  # noqa: BLE001 - cairosvg 的异常类型不稳定
         raise UnsupportedImageError(
             f"SVG 解析失败：{exc}",
@@ -329,7 +410,7 @@ def decode_image(
 
         # 动图：显式定位到目标帧，避免调用方误用首帧。
         if getattr(image, "is_animated", False) and image.n_frames > 1:
-            target = max(0, min(frame, image.n_frames - 1, MAX_ANIMATION_FRAMES - 1))
+            target = max(0, min(frame, image.n_frames - 1))
             image.seek(target)
 
         image.load()
@@ -439,7 +520,7 @@ def normalize_to_square(
         scaled = rgba.resize((new_w, new_h), _RESAMPLE)
 
         # 留白透明度由 opaque_pad 决定。历史实现这里恒为 0，导致 background
-        # 参数在 contain 模式下完全不生效（docs/09 要点 4.2）；现在两者都能表达。
+        # 参数在 contain 模式下完全不生效（docs/06 调研记录 4.2）；现在两者都能表达。
         pad_alpha = 255 if opaque_pad else 0
         canvas = Image.new("RGBA", (side, side), (*background, pad_alpha))
         offset = ((side - new_w) // 2, (side - new_h) // 2)

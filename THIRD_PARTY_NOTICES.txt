@@ -1,0 +1,34 @@
+IcoGenerator third-party notices
+================================
+
+IcoGenerator itself is licensed under AGPL-3.0-or-later. The following
+third-party components may be included in binary or source distributions.
+
+Pillow
+  License: MIT-CMU
+  Notice: licenses/Pillow.txt
+  Source: https://github.com/python-pillow/Pillow
+
+tkinterdnd2 (optional desktop dependency)
+  License: MIT
+  Notice: licenses/tkinterdnd2.txt
+  Source: https://github.com/Eliav2/tkinterdnd2
+
+ttkthemes (optional desktop dependency)
+  License: GPL-3.0-or-later; some themes include additional BSD-like notices
+  Notice: licenses/ttkthemes.txt and licenses/GPL-3.0.txt
+  Source: https://github.com/RedFantom/ttkthemes
+
+Python and Tcl/Tk (bundled by PyInstaller or provided by the runtime)
+  License: PSF-2.0 and Tcl/Tk license terms
+  Notice: licenses/Python-PSF.txt and licenses/Tcl-Tk.txt
+  Source: https://github.com/python/cpython
+
+PyInstaller (build tool; bootloader may be embedded in executables)
+  License: GPL-2.0-or-later with bootloader exception
+  Notice: licenses/PyInstaller.txt
+  Source: https://github.com/pyinstaller/pyinstaller
+
+The complete license texts are included in the licenses/ directory.
+Binary distributions include this file and the licenses/ directory.
+Source distributions include the same notices.

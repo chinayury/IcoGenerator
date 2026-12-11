@@ -18,9 +18,11 @@ import io
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import threading
 import time
+from collections import deque
 from copy import deepcopy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,10 +53,11 @@ from .core import (
     describe_site_assets,
     estimate_ico_cost,
     hints_to_dicts,
+    png_bytes,
     quality_hints,
     worst_level,
 )
-from .core.errors import IcogenError
+from .core.errors import IcogenError, StorageQuotaError
 from .queue import UploadQueue
 from .storage import LocalStore, sanitize_filename
 
@@ -125,9 +128,24 @@ def _json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+def _png_data_url(data: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
 def _web_dir() -> Path:
     """管理页面静态资源目录。"""
     return Path(__file__).parent / "web"
+
+
+def _is_loopback_host(host: str) -> bool:
+    """判断监听地址是否仅本机可达。"""
+    text = str(host or "").strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
 
 
 def _is_same_http_origin(origin: str, host: str) -> bool:
@@ -162,6 +180,13 @@ class IcoGenHandler(BaseHTTPRequestHandler):
     config: AppConfig
     admin_token: str
     require_auth: bool
+    generation_token: str
+    generation_auth_required: bool
+    generation_rate_limit: int
+    generation_rate_window: float
+    generation_slots: threading.BoundedSemaphore
+    generation_rate_lock: threading.Lock
+    generation_rate_buckets: Dict[str, deque]
 
     # GET 路由表，由 _register_get_routes() 在实例上填充
     _GET_ROUTES: Dict[str, Callable[[Dict[str, Any]], None]]
@@ -221,7 +246,8 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 return
             remaining -= len(chunk)
 
-    def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+    def _send_json(self, payload: Any, status: int = HTTPStatus.OK,
+                   extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = _json_bytes(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -230,15 +256,17 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _send_error_json(self, message: str, status: int = HTTPStatus.BAD_REQUEST,
-                         hint: str = "") -> None:
+                         hint: str = "", *, extra_headers: Optional[Dict[str, str]] = None) -> None:
         payload: Dict[str, Any] = {"ok": False, "error": message}
         if hint:
             payload["hint"] = hint
-        self._send_json(payload, status)
+        self._send_json(payload, status, extra_headers)
 
     def _send_binary(self, data: bytes, content_type: str,
                      filename: str = "", *, download: bool = False) -> None:
@@ -284,6 +312,45 @@ class IcoGenHandler(BaseHTTPRequestHandler):
             self._drain_body()
             message = "缺少管理令牌" if not header.startswith("Bearer ") else "管理令牌无效"
             self._send_error_json(message, HTTPStatus.UNAUTHORIZED)
+            return False
+        return True
+
+    def _check_generation_access(self) -> bool:
+        """远程生成接口鉴权与滑动窗口限流；回环模式保持兼容。"""
+        if not self.generation_auth_required:
+            return True
+
+        header = self.headers.get("Authorization") or ""
+        authorized = False
+        if header.startswith("Bearer "):
+            authorized = secrets.compare_digest(header[7:].strip(), self.generation_token)
+        if not authorized:
+            self._drain_body()
+            message = "缺少生成令牌" if not header.startswith("Bearer ") else "生成令牌无效"
+            self._send_error_json(message, HTTPStatus.UNAUTHORIZED)
+            return False
+
+        now = time.monotonic()
+        cutoff = now - self.generation_rate_window
+        client = self.client_address[0]
+        with self.generation_rate_lock:
+            bucket = self.generation_rate_buckets.setdefault(client, deque())
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.generation_rate_limit:
+                retry_after = max(1, int(bucket[0] + self.generation_rate_window - now) + 1)
+            else:
+                retry_after = 0
+                bucket.append(now)
+            if len(self.generation_rate_buckets) > 4096:
+                self.generation_rate_buckets.pop(next(iter(self.generation_rate_buckets)))
+        if retry_after:
+            self._drain_body()
+            self._send_error_json(
+                "生成请求过于频繁，请稍后重试",
+                HTTPStatus.TOO_MANY_REQUESTS,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
             return False
         return True
 
@@ -412,6 +479,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
             "version": VERSION,
             "storage_enabled": self.config.storage.enabled,
             "scheduler_enabled": self.config.scheduler.enabled,
+            "generation_auth_required": self.generation_auth_required,
         })
 
     def _handle_presets(self, _query: Dict[str, Any]) -> None:
@@ -452,6 +520,12 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 "interval_minutes": self.config.scheduler.interval_minutes,
                 "batch_size": self.config.scheduler.batch_size,
                 "max_retries": self.config.scheduler.max_retries,
+            },
+            "security": {
+                "rate_limit_per_minute": self.config.security.rate_limit_per_minute,
+                "max_concurrent_generations": self.config.security.max_concurrent_generations,
+                "max_artifacts": self.config.security.max_artifacts,
+                "max_storage_bytes": self.config.security.max_storage_bytes,
             },
             "output_dir": str(self.store.root),
             "queue": self.queue.status(),
@@ -533,8 +607,21 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         if not self._check_content_type():
             return
 
+        generation_route = route in ("/api/generate", "/api/bundle", "/api/site-assets")
+        if generation_route:
+            if not self._check_generation_access():
+                return
+            if not self.generation_slots.acquire(blocking=False):
+                self._drain_body()
+                self._send_error_json(
+                    "当前生成任务较多，请稍后重试",
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    extra_headers={"Retry-After": "1"},
+                )
+                return
+
         try:
-            # ---- 前台生成接口（无需鉴权，仅本机可达）----
+            # ---- 前台生成接口（回环免令牌；远程需独立生成令牌）----
             if route == "/api/generate":
                 self._handle_generate()
                 return
@@ -587,18 +674,29 @@ class IcoGenHandler(BaseHTTPRequestHandler):
 
             self._send_error_json("接口不存在", HTTPStatus.NOT_FOUND)
 
+        except StorageQuotaError as exc:
+            self._send_error_json(exc.message, HTTPStatus.INSUFFICIENT_STORAGE, exc.hint)
         except IcogenError as exc:
             self._send_error_json(exc.message, HTTPStatus.BAD_REQUEST, exc.hint)
         except Exception as exc:  # noqa: BLE001
             LOGGER.exception("POST %s 处理失败", route)
             self._send_error_json(f"服务内部错误：{exc}", HTTPStatus.INTERNAL_SERVER_ERROR)
+        finally:
+            if generation_route:
+                self.generation_slots.release()
 
     # ---------------- 处理函数 ----------------
 
     def _parse_frame(self, payload: Dict[str, Any]) -> int:
-        """解析动图帧序号（非负整数；超出动图实际帧数时由核心自动取最后一帧）。"""
-        frame = _safe_int(payload.get("frame"), 0, low=0, high=100000)
-        return frame
+        """解析动图帧序号：负数归一为 0，超出实际帧数由核心取最后一帧。"""
+        value = payload.get("frame", 0)
+        if isinstance(value, bool):
+            raise IcogenError("frame 必须是整数")
+        if isinstance(value, int):
+            return max(0, value)
+        if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+            return max(0, int(value.strip()))
+        raise IcogenError("frame 必须是整数")
 
     def _handle_generate(self) -> None:
         """生成 ICO。
@@ -637,6 +735,27 @@ class IcoGenHandler(BaseHTTPRequestHandler):
             background=background, opaque_pad=opaque_pad, padding=padding,
             bitmap_format=bitmap_format, trim=trim, trim_margin=trim_margin,
         )
+
+        from PIL import Image
+
+        previews: Dict[str, str] = {}
+        with Image.open(io.BytesIO(combined)) as icon:
+            for width, height in sizes:
+                frame = icon.ico.getimage((width, height)).convert("RGBA")
+                buffer = io.BytesIO()
+                frame.save(buffer, format="PNG", optimize=True)
+                previews[f"{width}x{height}"] = _png_data_url(buffer.getvalue())
+        maskable_preview = None
+        if (
+            _parse_bool_field(payload, "include_maskable")
+            and str(payload.get("asset_set") or "full") == "full"
+        ):
+            maskable_preview = _png_data_url(png_bytes(
+                image, (256, 256), "maskable", safe_zone=safe_zone,
+                background=background, opaque_pad=opaque_pad, padding=padding,
+                trim=trim, trim_margin=trim_margin,
+            ))
+
         analysis = analyze_source(image, sizes)
         hints = quality_hints(image, sizes, combined)
         record = self.store.save_bytes(
@@ -655,6 +774,8 @@ class IcoGenHandler(BaseHTTPRequestHandler):
             "sha256": record.sha256,
             "sizes": [list(s) for s in sizes],
             "ico_base64": base64.b64encode(combined).decode("ascii"),
+            "previews": previews,
+            "maskable_preview": maskable_preview,
             "upload_status": record.upload_status,
             "analysis": {
                 "width": analysis["width"],
@@ -666,7 +787,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 "upscaled_targets": analysis["upscaled_targets"],
                 "cost": estimate_ico_cost(record.size, sizes),
             },
-            # 分级质量提示（docs/09 要点 5.1）：level/code/message 三字段，
+            # 分级质量提示（docs/06 调研记录 5.1）：level/code/message 三字段，
             # 前端按 level 决定颜色，不靠匹配中文文案。
             "hints": hints_to_dicts(hints),
             "hint_level": worst_level(hints),
@@ -678,7 +799,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         """解析安全区比例、留白颜色、补边透明度、通用留白比例与 ICO 帧格式。
 
         颜色与比例的非法值在这里就失败，而不是等生成完才发现问题
-        （借鉴 altophp/favicon 的「生成前校验」，docs/09 要点 6.2）。
+        （借鉴 altophp/favicon 的「生成前校验」，docs/06 调研记录 6.2）。
         """
         try:
             safe_zone = float(payload.get("safe_zone") or MASKABLE_SAFE_ZONE)
@@ -720,11 +841,11 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 f"background 不是合法十六进制颜色：{payload.get('background')}"
             ) from exc
 
-        return safe_zone, background, bool(payload.get("opaque_pad")), padding, bitmap_format
+        return safe_zone, background, _parse_bool_field(payload, "opaque_pad"), padding, bitmap_format
 
     def _parse_trim_params(self, payload: Dict[str, Any]) -> Tuple[bool, float]:
         """解析透明边框裁切选项；默认关闭并保持历史输出。"""
-        trim = bool(payload.get("trim"))
+        trim = _parse_bool_field(payload, "trim")
         try:
             trim_margin = float(payload.get("trim_margin") or MIN_TRIM_MARGIN)
         except (TypeError, ValueError) as exc:
@@ -750,7 +871,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                     setattr(storage, key, str(payload[key]).strip())
             for key in ("path_style", "use_ssl"):
                 if key in payload:
-                    setattr(storage, key, bool(payload[key]))
+                    setattr(storage, key, _parse_bool_field(payload, key))
             if "timeout" in payload:
                 storage.timeout = _safe_int(payload["timeout"], storage.timeout, low=1, high=300)
 
@@ -761,11 +882,11 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 storage.secret_key = str(payload["secret_key"]).strip()
 
             if "enabled" in payload:
-                storage.enabled = bool(payload["enabled"])
+                storage.enabled = _parse_bool_field(payload, "enabled")
 
             scheduler = candidate.scheduler
             if "scheduler_enabled" in payload:
-                scheduler.enabled = bool(payload["scheduler_enabled"])
+                scheduler.enabled = _parse_bool_field(payload, "scheduler_enabled")
             for key, attr, low, high in (
                 ("interval_minutes", "interval_minutes", 1, 1440),
                 ("batch_size", "batch_size", 1, 1000),
@@ -808,7 +929,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         """清理历史产物（保留最近 N 条；借鉴 duma520 清除历史记录能力）。"""
         payload = self._read_json()
         keep = _safe_int(payload.get("keep"), 100, low=1, high=5000)
-        dry_run = bool(payload.get("dry_run"))
+        dry_run = _parse_bool_field(payload, "dry_run")
         result = self.store.prune(keep_last=keep, dry_run=dry_run)
         self._send_json({"ok": True, **result})
 
@@ -922,7 +1043,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
             image,
             ico_sizes=sizes,
             fit_mode=fit_mode,
-            include_maskable=bool(payload.get("include_maskable")),
+            include_maskable=_parse_bool_field(payload, "include_maskable"),
             name=str(payload.get("name") or "My App"),
             theme_color=str(payload.get("theme_color") or "#ffffff"),
             safe_zone=safe_zone,
@@ -991,6 +1112,24 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         self._send_binary(build_zip_bytes(files), "application/zip", "icons.zip", download=True)
 
 
+def _parse_bool_field(payload: Dict[str, Any], key: str, default: bool = False) -> bool:
+    """严格解析 JSON 布尔字段，避免字符串 ``"false"`` 被当作真值。"""
+    if key not in payload:
+        return default
+    value = payload[key]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+    raise IcogenError(f"{key} 必须是布尔值")
+
+
 def _safe_int(value: Any, default: int, low: int = 1, high: int = 100000) -> int:
     """安全整数解析，越界回退默认值。"""
     try:
@@ -1011,6 +1150,10 @@ class IcoGenServer:
     ):
         self.config = config
         self.store = store
+        if store.max_artifacts is None:
+            store.max_artifacts = config.security.max_artifacts
+        if store.max_storage_bytes is None:
+            store.max_storage_bytes = config.security.max_storage_bytes
         self.config_path = (
             Path(config_path).expanduser().resolve()
             if config_path else default_config_path()
@@ -1018,6 +1161,15 @@ class IcoGenServer:
         self._config_lock = threading.RLock()
         self.queue = UploadQueue(store, config)
         self.admin_token = secrets.token_urlsafe(32)
+        self.generation_token = (
+            os.environ.get("ICOGEN_API_TOKEN", "").strip() or secrets.token_urlsafe(32)
+        )
+        self._generation_auth_required = False
+        self._generation_rate_lock = threading.Lock()
+        self._generation_rate_buckets: Dict[str, deque] = {}
+        self._generation_slots = threading.BoundedSemaphore(
+            config.security.max_concurrent_generations
+        )
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -1028,12 +1180,14 @@ class IcoGenServer:
         这里刻意**不**因为「只监听 127.0.0.1」就放宽：同机任意进程、以及
         用户浏览器里任意网页发出的跨站请求（CSRF / DNS rebinding）都能打到
         回环地址。回环不是鉴权边界，因此配置、上传、下载一律要求 Bearer 令牌。
-        前台的 ``/api/generate`` 不需要令牌，它只写本地磁盘、不改配置。
+        前台的 ``/api/generate`` 在回环监听时不需要令牌；非回环监听时
+        使用独立生成令牌，避免与管理令牌混用。
         """
         return True
 
     def start(self) -> Tuple[str, int]:
         """启动服务，返回 (host, port)。"""
+        self._generation_auth_required = not _is_loopback_host(self.config.host)
         handler = type("BoundHandler", (IcoGenHandler,), {
             "store": self.store,
             "queue": self.queue,
@@ -1042,6 +1196,13 @@ class IcoGenServer:
             "config_lock": self._config_lock,
             "admin_token": self.admin_token,
             "require_auth": self.require_auth,
+            "generation_token": self.generation_token,
+            "generation_auth_required": self._generation_auth_required,
+            "generation_rate_limit": self.config.security.rate_limit_per_minute,
+            "generation_rate_window": 60.0,
+            "generation_slots": self._generation_slots,
+            "generation_rate_lock": self._generation_rate_lock,
+            "generation_rate_buckets": self._generation_rate_buckets,
             # 路由表存在类上，值是未绑定的函数；分发时由 do_GET 传 self。
             # BaseHTTPRequestHandler 每个连接新建一个实例，若在 __init__ 里
             # 注册会反复重建表，因此放类体 dict。
@@ -1086,6 +1247,8 @@ def serve_forever(
     host, port = server.start()
     print(f"IcoGenerator 后台服务已启动：http://{host}:{port}")
     print(f"管理员令牌：{server.admin_token}")
+    if server._generation_auth_required:
+        print(f"生成令牌：{server.generation_token}")
     print("按 Ctrl+C 退出")
     try:
         while True:

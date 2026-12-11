@@ -21,6 +21,13 @@
 
     <span class="badge" id="statusBadge">检查服务…</span>
 
+    <div class="remote-auth" id="remoteAuth" hidden>
+      <label for="generationToken">生成令牌</label>
+      <input type="password" id="generationToken" autocomplete="off" spellcheck="false" placeholder="远程服务需要">
+      <button type="button" class="btn small" id="saveGenerationToken">保存令牌</button>
+      <p class="msg" id="authMsg" role="status"></p>
+    </div>
+
     <nav class="steps" aria-label="操作步骤">
       <a href="#stepSource"><i>1</i><span>导入源图</span></a>
       <a href="#stepSpec"><i>2</i><span>定制输出</span></a>

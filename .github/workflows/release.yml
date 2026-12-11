@@ -8,7 +8,6 @@ on:
       version:
         description: "Existing tag to release (e.g. v0.1.0)"
         required: true
-        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -22,17 +21,37 @@ jobs:
     name: Python package
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+      - name: Verify version consistency
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["VERSION"].removeprefix("v")
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          init = Path("src/icogenerator/__init__.py").read_text(encoding="utf-8")
+          actual = re.search(r'__version__\s*=\s*"([^"]+)"', init).group(1)
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          assert project["project"]["version"] == expected, "pyproject version mismatch"
+          assert actual == expected, "__version__ mismatch"
+          assert f"## [v{expected}]" in changelog, "CHANGELOG entry missing"
+          PY
       - run: |
-          python -m pip install --upgrade pip build
+          python -m pip install --upgrade pip build==1.3.0
           python -m build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-dist
           path: dist/*
@@ -43,27 +62,32 @@ jobs:
     name: Windows desktop and CLI
     runs-on: windows-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ".[dnd]" ttkthemes pyinstaller
+          python -m pip install -r packaging/requirements-build.txt
+          python -m pip install --no-deps .
       - name: Build executables
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name IcoGenerator-Desktop --collect-data icogenerator --collect-all tkinterdnd2 --distpath release/windows --workpath build/pyinstaller-desktop packaging/pyinstaller_desktop.py
-          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --distpath release/windows --workpath build/pyinstaller-cli packaging/pyinstaller_cli.py
+          pyinstaller --noconfirm --clean --onefile --windowed --name IcoGenerator-Desktop --collect-data icogenerator --collect-all tkinterdnd2 --add-data "THIRD_PARTY_NOTICES.txt;." --add-data "licenses;licenses" --distpath release/windows --workpath build/pyinstaller-desktop packaging/pyinstaller_desktop.py
+          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --add-data "THIRD_PARTY_NOTICES.txt;." --add-data "licenses;licenses" --distpath release/windows --workpath build/pyinstaller-cli packaging/pyinstaller_cli.py
       - name: Package zip
         shell: pwsh
         run: |
-          Copy-Item -Path README.md, LICENSE -Destination release/windows/
+          Copy-Item -Path README.md, LICENSE, THIRD_PARTY_NOTICES.txt -Destination release/windows/
+          Copy-Item -Path licenses -Destination release/windows/ -Recurse
           Compress-Archive -Path release/windows/* -DestinationPath "IcoGenerator-$env:VERSION-Windows-x64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-package
           path: IcoGenerator-*-Windows-x64.zip
@@ -74,24 +98,29 @@ jobs:
     name: Linux CLI and server
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install . pyinstaller
+          python -m pip install -r packaging/requirements-build.txt
+          python -m pip install --no-deps .
       - name: Build executable
         run: |
-          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --distpath release/linux --workpath build/pyinstaller-linux packaging/pyinstaller_cli.py
-          cp README.md LICENSE release/linux/
+          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --add-data "THIRD_PARTY_NOTICES.txt:." --add-data "licenses:licenses" --distpath release/linux --workpath build/pyinstaller-linux packaging/pyinstaller_cli.py
+          cp README.md LICENSE THIRD_PARTY_NOTICES.txt release/linux/
+          cp -R licenses release/linux/
           cd release/linux
-          tar -czf "../IcoGenerator-${VERSION}-Linux-x86_64.tar.gz" icogen README.md LICENSE
-      - uses: actions/upload-artifact@v4
+          tar -czf "../IcoGenerator-${VERSION}-Linux-x86_64.tar.gz" icogen README.md LICENSE THIRD_PARTY_NOTICES.txt licenses
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-package
           path: release/IcoGenerator-*-Linux-x86_64.tar.gz
@@ -102,24 +131,28 @@ jobs:
     name: Docker image (GHCR)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/icogenerator
           tags: |
             type=raw,value=${{ env.VERSION }}
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: true
@@ -139,23 +172,30 @@ jobs:
     needs: [dist, windows, linux, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
+          persist-credentials: false
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: python-dist
           path: artifacts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-package
           path: artifacts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-package
           path: artifacts
+      - name: Generate checksums
+        working-directory: artifacts
+        run: |
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
       - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -163,7 +203,7 @@ jobs:
           set -euo pipefail
           ls -R artifacts
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" artifacts/* --clobber
+            gh release upload "$VERSION" artifacts/*
           else
             gh release create "$VERSION" artifacts/* --title "IcoGenerator $VERSION" --generate-notes
           fi
@@ -178,9 +218,10 @@ jobs:
       packages: write
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
+          persist-credentials: false
           fetch-depth: 0
       - name: Delete assets from older releases
         env:

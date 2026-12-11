@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 常见问题
+    url: https://github.com/chinayury/IcoGenerator/blob/main/FAQ.md
+    about: 安装、PATH、SVG、兼容性和远程部署问题
+  - name: 部署教程
+    url: https://github.com/chinayury/IcoGenerator/blob/main/docs/02-环境部署教程.md
+    about: 安装、配置、Docker 与对象存储
+  - name: 私密安全报告
+    url: https://github.com/chinayury/IcoGenerator/security/advisories/new
+    about: 安全漏洞请私下报告，不要创建公开 Issue

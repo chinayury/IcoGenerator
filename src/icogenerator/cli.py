@@ -130,7 +130,7 @@ def _parse_sizes(text: str) -> list[tuple[int, int]]:
 def _parse_color(text: str) -> tuple[int, int, int]:
     """解析 ``#rrggbb`` / ``rrggbb`` 颜色。
 
-    非法颜色在生成前就失败，而不是等产出不可用的结果（docs/09 要点 6.2）。
+    非法颜色在生成前就失败，而不是等产出不可用的结果（docs/06 调研记录 6.2）。
     """
     value = (text or "").strip().lstrip("#")
     if len(value) != 6:
@@ -191,7 +191,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
     if not args.dry_run:
         config = load_config(args.config)
         output_root = resolve_output_dir(config, None if ico_file_override else args.output_dir)
-        store = LocalStore(output_root)
+        store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
     sizes = _parse_sizes(args.sizes)
     background = _parse_color(args.background)
     safe_zone = _parse_safe_zone(args.safe_zone)
@@ -427,7 +427,7 @@ def cmd_compose(args: argparse.Namespace) -> int:
     output_root = resolve_output_dir(
         config, None if explicit_target else args.output_dir
     )
-    store = LocalStore(output_root)
+    store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
     try:
         record = store.save_bytes(
             data,
@@ -460,7 +460,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         config.port = args.port
 
     output_root = resolve_output_dir(config)
-    store = LocalStore(output_root)
+    store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
     serve_forever(config, store, args.config)
     return 0
 
@@ -476,7 +476,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     """打印当前配置（凭据脱敏）与产物统计。"""
     config = load_config(args.config)
     output_root = resolve_output_dir(config)
-    stats = LocalStore(output_root).stats()
+    stats = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes).stats()
 
     _print(f"IcoGenerator v{__version__}")
     _print(f"配置文件      : {args.config or '(默认路径)'}")
@@ -494,7 +494,7 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """运行前自检（docs/09 要点 5.2）。
+    """运行前自检（docs/06 调研记录 5.2）。
 
     借鉴 alonw0/web-asset-generator 的 check_dependencies.py：把「环境缺什么」
     在生成之前说清楚，而不是等用户点了生成才看到一句看不懂的 ImportError。
@@ -569,7 +569,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
     """
     config = load_config(args.config)
     output_root = resolve_output_dir(config, args.output_dir)
-    store = LocalStore(output_root)
+    store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
     keep = max(1, min(5000, args.keep))
     result = store.prune(keep_last=keep, dry_run=args.dry_run or not args.yes)
 
@@ -595,7 +595,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     """列出本地产物（id / 文件 / 大小 / 尺寸 / 上传状态 / 时间）。"""
     config = load_config(args.config)
     output_root = resolve_output_dir(config)
-    store = LocalStore(output_root)
+    store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
     records = store.list_artifacts(limit=args.limit)
     stats = store.stats()
 
@@ -624,7 +624,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     output_root = resolve_output_dir(config)
 
     if args.artifact_id:
-        store = LocalStore(output_root)
+        store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
         try:
             record = store.get_artifact(args.artifact_id)
         except IcogenError as exc:
@@ -657,7 +657,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
     """删除单个产物（需 --yes 确认）。"""
     config = load_config(args.config)
     output_root = resolve_output_dir(config)
-    store = LocalStore(output_root)
+    store = LocalStore(output_root, max_artifacts=config.security.max_artifacts, max_storage_bytes=config.security.max_storage_bytes)
 
     if not args.yes:
         _print(f"预演：将删除产物 {args.artifact_id}；确认后加 --yes 执行。")

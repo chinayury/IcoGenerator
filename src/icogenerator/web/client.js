@@ -22,6 +22,7 @@ let mergedBlobUrl = null;
 let siteAssetsBlobUrl = null;
 let bundleBlobUrl = null;
 let generating = false;
+let generationAuthRequired = false;
 
 /* ---------- 服务探测 ---------- */
 async function checkServer() {
@@ -31,9 +32,34 @@ async function checkServer() {
     setBadge('服务已就绪 v' + data.version, 'ok');
     // 版本号单一来源是后端 /api/health，页面不硬编码，发版不再漏改
     document.title = 'IcoGenerator · ICO 图标生成器 v' + data.version;
+    generationAuthRequired = Boolean(data.generation_auth_required);
+    $('remoteAuth').hidden = !generationAuthRequired;
+    if (generationAuthRequired) {
+      $('generationToken').value = sessionStorage.getItem('icogen-generation-token') || '';
+      if ($('generationToken').value) setMsg('authMsg', '已恢复本次会话的生成令牌', 'ok');
+    }
   } catch (e) {
     setBadge('未连接到本地服务', 'err');
   }
+}
+
+function generationHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (!generationAuthRequired) return headers;
+  const token = $('generationToken').value.trim();
+  if (token) headers.Authorization = 'Bearer ' + token;
+  return headers;
+}
+
+function saveGenerationToken() {
+  const token = $('generationToken').value.trim();
+  if (!token) {
+    sessionStorage.removeItem('icogen-generation-token');
+    setMsg('authMsg', '已清除生成令牌', 'ok');
+    return;
+  }
+  sessionStorage.setItem('icogen-generation-token', token);
+  setMsg('authMsg', '生成令牌已保存到当前会话', 'ok');
 }
 
 function setBadge(text, kind) {
@@ -106,7 +132,7 @@ function updateGenButton() {
   $('btnGen').disabled = generating || !currentFile || selected.size === 0;
 }
 
-/* 分级提示（docs/09 要点 5.1）：
+/* 分级提示（docs/06 调研记录 5.1）：
    服务端返回 hints[{level, code, message}]，前端按 level 决定样式，
    不匹配中文文案——文案可改，level 与 code 稳定。 */
 function renderWarnings(data) {
@@ -200,6 +226,10 @@ function arrayBufferToBase64(buffer) {
 /* ---------- 生成 ---------- */
 async function generate() {
   if (generating || !currentFile || selected.size === 0) return;
+  if (generationAuthRequired && !$('generationToken').value.trim()) {
+    setMsg('genMsg', '请先在左侧输入生成令牌', 'err');
+    return;
+  }
 
   generating = true;
   updateGenButton();
@@ -227,7 +257,7 @@ async function generate() {
 
     const resp = await fetch('/api/generate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: generationHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     const data = await resp.json();
@@ -236,7 +266,7 @@ async function generate() {
     if (mergedBlobUrl) URL.revokeObjectURL(mergedBlobUrl);
     mergedBlobUrl = URL.createObjectURL(base64ToBlob(data.ico_base64, 'image/x-icon'));
     const sizes = data.sizes.map((size) => Array.isArray(size) ? size[0] : size);
-    renderPreview(sourceImage, sizes, payload.include_maskable);
+    renderPreview(data.previews, sizes, payload.include_maskable, data.maskable_preview, sourceImage);
     renderWarnings(data);
     $('btnSaveBundle').onclick = () => downloadBundle(payload);
     refreshSiteAssetsButton(payload);
@@ -257,11 +287,8 @@ function base64ToBlob(b64, type) {
   return new Blob([bytes], { type: type });
 }
 
-/* 真实像素瓦片（docs/09 要点 6.1）：
-   预览区为了看得清会放大，用户看不到 16px 下的真实观感。
-   这里对 <= 48 的尺寸额外给一块 1:1 画布，配 image-rendering: pixelated，
-   回答「缩到这么小还能认出吗」。 */
-function renderActualTiles(sourceImage, sizes) {
+/* 真实像素瓦片：直接展示服务端从生成 ICO 解码出的帧。 */
+function renderActualTiles(previews, sizes) {
   const box = $('actualTiles');
   if (!box) return;
   box.textContent = '';
@@ -274,33 +301,39 @@ function renderActualTiles(sourceImage, sizes) {
   box.appendChild(head);
 
   small.forEach((size) => {
+    const src = previews && previews[String(size)];
+    if (!src) return;
     const cell = document.createElement('div');
     cell.className = 'tile actual';
 
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-
-    const w = sourceImage.naturalWidth;
-    const h = sourceImage.naturalHeight;
-    const side = Math.min(w, h);
-    ctx.drawImage(sourceImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, size, size);
+    const img = document.createElement('img');
+    img.className = 'tile-img';
+    img.src = src;
+    img.width = size;
+    img.height = size;
+    img.alt = size + '×' + size + ' 实际像素预览';
 
     const label = document.createElement('small');
     label.textContent = size + '×' + size;
 
-    cell.appendChild(canvas);
+    cell.appendChild(img);
     cell.appendChild(label);
     box.appendChild(cell);
   });
 }
 
-function renderPreview(sourceImage, sizes, showMaskable = false) {
+function drawFallbackPreview(canvas, sourceImage, px) {
+  const ctx = canvas.getContext('2d');
+  const w = sourceImage.naturalWidth;
+  const h = sourceImage.naturalHeight;
+  const side = Math.min(w, h);
+  ctx.drawImage(sourceImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, px, px);
+}
+
+function renderPreview(previews, sizes, showMaskable = false, maskablePreview = null, sourceImage = null) {
   const box = $('preview');
   box.textContent = '';
-  renderActualTiles(sourceImage, sizes);
+  renderActualTiles(previews, sizes);
 
   const maxTile = 56;
   const items = showMaskable ? [...sizes, 'maskable'] : sizes;
@@ -309,28 +342,31 @@ function renderPreview(sourceImage, sizes, showMaskable = false) {
     const cell = document.createElement('div');
     cell.className = 'tile';
 
-    const canvas = document.createElement('canvas');
     const px = Math.min(typeof item === 'number' ? item : 256, maxTile);
-    canvas.width = px;
-    canvas.height = px;
-    const ctx = canvas.getContext('2d');
-
-    const w = sourceImage.naturalWidth;
-    const h = sourceImage.naturalHeight;
-    const side = Math.min(w, h);
-    ctx.drawImage(sourceImage, (w - side) / 2, (h - side) / 2, side, side, 0, 0, px, px);
+    const src = item === 'maskable' ? maskablePreview : (previews && previews[String(item)]);
+    if (src) {
+      const img = document.createElement('img');
+      img.className = 'tile-img';
+      img.src = src;
+      img.width = px;
+      img.height = px;
+      img.alt = item === 'maskable' ? 'maskable 安全区预览' : item + '×' + item + ' 预览';
+      cell.appendChild(img);
+    } else if (sourceImage) {
+      const canvas = document.createElement('canvas');
+      canvas.width = px;
+      canvas.height = px;
+      drawFallbackPreview(canvas, sourceImage, px);
+      cell.appendChild(canvas);
+    }
 
     if (item === 'maskable') {
-      ctx.strokeStyle = '#2563eb';
-      ctx.lineWidth = 2;
-      const inset = px * 0.1;
-      ctx.strokeRect(inset, inset, px - inset * 2, px - inset * 2);
+      cell.classList.add('maskable');
     }
 
     const label = document.createElement('small');
     label.textContent = item === 'maskable' ? 'maskable 安全区' : item + '×' + item;
 
-    cell.appendChild(canvas);
     cell.appendChild(label);
     box.appendChild(cell);
   });
@@ -359,7 +395,7 @@ async function downloadBundle(payload) {
   try {
     const resp = await fetch('/api/bundle', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: generationHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     if (!resp.ok) {
@@ -390,7 +426,7 @@ function refreshSiteAssetsButton(payload) {
     try {
       const resp = await fetch('/api/site-assets', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: generationHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           ...payload,
           name: $('siteAppName').value.trim() || 'My App',
@@ -442,6 +478,10 @@ $('drop').addEventListener('drop', (e) => {
 });
 
 $('btnGen').addEventListener('click', generate);
+$('saveGenerationToken').addEventListener('click', saveGenerationToken);
+$('generationToken').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') saveGenerationToken();
+});
 
 buildPresets();
 buildSizes();

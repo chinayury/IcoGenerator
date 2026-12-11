@@ -27,6 +27,7 @@ config.json
 .mimosa/
 .pytest-tmp/
 .playwright-mcp/
+.zcode/
 
 # 编辑器与操作系统
 .idea/

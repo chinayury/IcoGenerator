@@ -148,6 +148,34 @@ class SchedulerConfig:
 
 
 @dataclass
+class SecurityConfig:
+    """服务暴露与本地存储保护。"""
+
+    # 远程生成接口每个 IP 每分钟允许的请求数
+    rate_limit_per_minute: int = 30
+    # 同时执行的生成任务上限
+    max_concurrent_generations: int = 2
+    # 本地产物数量与字节配额
+    max_artifacts: int = 5000
+    max_storage_bytes: int = 1024 * 1024 * 1024
+
+    def validate(self) -> None:
+        for name in ("rate_limit_per_minute", "max_concurrent_generations",
+                     "max_artifacts", "max_storage_bytes"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise StorageConfigError(f"security.{name} 必须是整数")
+        if not 1 <= self.rate_limit_per_minute <= 10000:
+            raise StorageConfigError("security.rate_limit_per_minute 必须在 1-10000 之间")
+        if not 1 <= self.max_concurrent_generations <= 64:
+            raise StorageConfigError("security.max_concurrent_generations 必须在 1-64 之间")
+        if not 1 <= self.max_artifacts <= 1000000:
+            raise StorageConfigError("security.max_artifacts 必须在 1-1000000 之间")
+        if not 1024 * 1024 <= self.max_storage_bytes <= 1024 * 1024 * 1024 * 1024:
+            raise StorageConfigError("security.max_storage_bytes 必须在 1 MiB-1 TiB 之间")
+
+
+@dataclass
 class UiPreferences:
     """界面偏好持久化。
 
@@ -218,6 +246,7 @@ class AppConfig:
     output_dir: str = ""
     storage: StorageConfig = field(default_factory=StorageConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
     # 界面偏好（记住用户上次的选择）
     ui: UiPreferences = field(default_factory=UiPreferences)
     # 后台服务监听地址；仅绑定回环，避免暴露到局域网
@@ -231,6 +260,8 @@ class AppConfig:
             raise StorageConfigError("storage 必须是对象")
         if not isinstance(self.scheduler, SchedulerConfig):
             raise StorageConfigError("scheduler 必须是对象")
+        if not isinstance(self.security, SecurityConfig):
+            raise StorageConfigError("security 必须是对象")
         if not isinstance(self.ui, UiPreferences):
             raise StorageConfigError("ui 必须是对象")
         if not isinstance(self.output_dir, str):
@@ -243,6 +274,7 @@ class AppConfig:
             raise StorageConfigError("access_log 必须是布尔值")
         self.storage.validate()
         self.scheduler.validate()
+        self.security.validate()
         self.ui.validate()
         if not (0 < self.port < 65536):
             raise StorageConfigError(f"port 必须在 1-65535 之间，当前为 {self.port}")
@@ -360,10 +392,11 @@ def _build_dataclass(cls: Any, data: Dict[str, Any]) -> Any:
             continue
         value = data[name]
         # 处理嵌套 dataclass（storage / scheduler / ui）
-        if isinstance(ftype, str) and ftype in ("StorageConfig", "SchedulerConfig", "UiPreferences"):
+        if isinstance(ftype, str) and ftype in ("StorageConfig", "SchedulerConfig", "SecurityConfig", "UiPreferences"):
             nested = {
                 "StorageConfig": StorageConfig,
                 "SchedulerConfig": SchedulerConfig,
+                "SecurityConfig": SecurityConfig,
                 "UiPreferences": UiPreferences,
             }[ftype]
             kwargs[name] = (
@@ -376,6 +409,7 @@ def _build_dataclass(cls: Any, data: Dict[str, Any]) -> Any:
                 "str": str, "int": int, "float": float, "bool": bool, "list": list,
                 "StorageConfig": StorageConfig,
                 "SchedulerConfig": SchedulerConfig,
+                "SecurityConfig": SecurityConfig,
                 "UiPreferences": UiPreferences,
             }.get(ftype if isinstance(ftype, str) else "", None)
             kwargs[name] = (
@@ -404,6 +438,10 @@ def _apply_env_overrides(config: AppConfig) -> AppConfig:
         "TIMEOUT": ("_timeout", int),
         "SCHEDULER_ENABLED": ("_sched_enabled", bool),
         "SCHEDULER_INTERVAL": ("_sched_interval", int),
+        "RATE_LIMIT_PER_MINUTE": ("_rate_limit", int),
+        "MAX_CONCURRENT_GENERATIONS": ("_max_concurrent", int),
+        "MAX_ARTIFACTS": ("_max_artifacts", int),
+        "MAX_STORAGE_BYTES": ("_max_storage_bytes", int),
     }
 
     storage_map = {
@@ -419,6 +457,12 @@ def _apply_env_overrides(config: AppConfig) -> AppConfig:
         "_timeout": ("timeout", int),
     }
     scheduler_map = {"_sched_enabled": ("enabled", bool), "_sched_interval": ("interval_minutes", int)}
+    security_map = {
+        "_rate_limit": ("rate_limit_per_minute", int),
+        "_max_concurrent": ("max_concurrent_generations", int),
+        "_max_artifacts": ("max_artifacts", int),
+        "_max_storage_bytes": ("max_storage_bytes", int),
+    }
 
     for env_suffix, (attr, caster) in mapping.items():
         raw = os.environ.get(ENV_PREFIX + env_suffix)
@@ -432,6 +476,9 @@ def _apply_env_overrides(config: AppConfig) -> AppConfig:
         elif attr in scheduler_map:
             target_attr, target_cast = scheduler_map[attr]
             target = config.scheduler
+        elif attr in security_map:
+            target_attr, target_cast = security_map[attr]
+            target = config.security
         else:
             target_attr, target_cast = attr, caster
             target = config
@@ -509,6 +556,12 @@ def _normalize_loaded_config(config: AppConfig) -> AppConfig:
     except StorageConfigError:
         LOGGER.warning("配置 section scheduler 非法，已回退默认值")
         config.scheduler = defaults.scheduler
+
+    try:
+        config.security.validate()
+    except StorageConfigError:
+        LOGGER.warning("配置 section security 非法，已回退默认值")
+        config.security = defaults.security
 
     config.ui.sizes = _normalize_ui_sizes(config.ui.sizes)
     try:

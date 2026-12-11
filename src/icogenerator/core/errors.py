@@ -40,6 +40,10 @@ class StorageError(IcogenError):
     """本地存储读写失败。"""
 
 
+class StorageQuotaError(StorageError):
+    """本地存储达到配置的数量或字节配额。"""
+
+
 class StorageConfigError(IcogenError):
     """对象存储配置缺失或非法。"""
 

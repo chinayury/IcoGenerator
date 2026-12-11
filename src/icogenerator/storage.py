@@ -27,7 +27,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .core.errors import StorageError
+from .core.errors import StorageError, StorageQuotaError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -182,12 +182,15 @@ class LocalStore:
             .icogen/    元数据（index.json）
     """
 
-    def __init__(self, root: Path | str):
+    def __init__(self, root: Path | str, *, max_artifacts: int | None = None,
+                 max_storage_bytes: int | None = None):
         self.root = Path(root).expanduser().resolve()
         self.icons_dir = self.root / "icons"
         self.bundles_dir = self.root / "bundles"
         self.meta_dir = self.root / ".icogen"
         self.index_path = self.meta_dir / "index.json"
+        self.max_artifacts = max_artifacts
+        self.max_storage_bytes = max_storage_bytes
         self._lock = threading.RLock()
         self._ensure_dirs()
 
@@ -259,6 +262,25 @@ class LocalStore:
         payload = json.dumps([r.to_dict() for r in trimmed], indent=2, ensure_ascii=False)
         _atomic_write_bytes(self.index_path, payload.encode("utf-8"))
 
+    @_synchronized
+    def _check_capacity(self, incoming_bytes: int) -> None:
+        """在写文件前检查数量与字节配额。"""
+        if self.max_artifacts is None and self.max_storage_bytes is None:
+            return
+        records = self._read_index()
+        if self.max_artifacts is not None and len(records) >= self.max_artifacts:
+            raise StorageQuotaError(
+                f"本地产物数量已达配额 {self.max_artifacts}",
+                hint="请先清理旧产物或调整 security.max_artifacts",
+            )
+        if self.max_storage_bytes is not None:
+            total = sum(record.size for record in records)
+            if total + incoming_bytes > self.max_storage_bytes:
+                raise StorageQuotaError(
+                    "本地存储空间已达配额",
+                    hint="请先清理旧产物或调整 security.max_storage_bytes",
+                )
+
     # ---------------- 写入 ----------------
 
     @_synchronized
@@ -298,6 +320,7 @@ class LocalStore:
             digest = hashlib.sha256(data).hexdigest()[:8]
             target = self._safe_path(self.icons_dir, f"{stem}-{digest}{ext}")
 
+        self._check_capacity(len(data))
         try:
             _atomic_write_bytes(target, data)
         except OSError as exc:
@@ -340,6 +363,7 @@ class LocalStore:
                 self.bundles_dir, f"{stem}-{int(time.time())}{ext}"
             )
 
+        self._check_capacity(len(data))
         try:
             _atomic_write_bytes(target, data)
         except OSError as exc:

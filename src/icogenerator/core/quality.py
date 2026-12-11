@@ -1,6 +1,6 @@
 """质量提示分级。
 
-借鉴来源（docs/09 要点 5.1）：alonw0/web-asset-generator 把每次校验封装为
+借鉴来源（docs/06 调研记录 5.1）：alonw0/web-asset-generator 把每次校验封装为
 带级别的结果（success / warning / error / info），并对「接近上限」的情况提前预警
 （文件大小超过上限的 80% 即给 warning）。本模块把同一思路落到 IcoGenerator：
 

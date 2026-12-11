@@ -6,8 +6,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# 先复制构建元数据与源码，安装运行时依赖（仅 Pillow）
-COPY pyproject.toml README.md LICENSE ./
+# 先复制构建元数据、许可与源码，安装运行时依赖（仅 Pillow）
+COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.txt ./
+COPY licenses ./licenses
 COPY src ./src
 
 RUN pip install --no-cache-dir . \

@@ -1,6 +1,6 @@
 """桌面版 ICO 图标生成器（Tkinter GUI）。
 
-相对旧版的改动（详见 docs/03-BUG修复清单.md）：
+相对旧版的改动（详见 docs/05-开发日志.md）：
 
 1. **多尺寸合并 ICO 不再崩溃** —— 旧版用 ``save_all=True``，Pillow 10+ 抛
    ``KeyError: 'ICO'``；现统一走核心引擎的 ``build_ico``。
@@ -148,7 +148,11 @@ class IcoGeneratorApp:
         self.root = root
         self.config = config or load_config()
         self.output_dir = resolve_output_dir(self.config)
-        self.store = LocalStore(self.output_dir)
+        self.store = LocalStore(
+            self.output_dir,
+            max_artifacts=self.config.security.max_artifacts,
+            max_storage_bytes=self.config.security.max_storage_bytes,
+        )
 
         # 运行时状态
         self.image: Image.Image | None = None
@@ -370,7 +374,7 @@ class IcoGeneratorApp:
         ttk.Combobox(fit_row, textvariable=self.fit_var, state="readonly",
                      values=[label for label, _ in FIT_MODES], width=34).pack(side=tk.LEFT)
 
-        # maskable 安全区比例与 contain 补边颜色（docs/09 要点 4.2、4.3）
+        # maskable 安全区比例与 contain 补边颜色（docs/06 调研记录 4.2、4.3）
         param_row = ttk.Frame(card, style="TFrame")
         param_row.pack(fill=tk.X, pady=(8, 0))
         ttk.Label(param_row, text="安全区比例：", style="Body.TLabel").pack(side=tk.LEFT)
@@ -498,7 +502,7 @@ class IcoGeneratorApp:
         )
         self.save_site_btn.pack(side=tk.LEFT, padx=(0, 8))
 
-        # 小尺寸可读性对照（docs/09 要点 6.1）
+        # 小尺寸可读性对照（docs/06 调研记录 6.1）
         self.readability_btn = ttk.Button(
             export, text="可读性检查", command=self.show_readability,
             style="Ghost.TButton", state=tk.DISABLED,
@@ -552,7 +556,7 @@ class IcoGeneratorApp:
     def _quality_params(self) -> tuple[float, tuple[int, int, int], bool, float]:
         """读取安全区比例、留白颜色、补边透明度与通用留白比例。
 
-        非法值在生成前就报错，而不是等产出不可用的结果（docs/09 要点 6.2）。
+        非法值在生成前就报错，而不是等产出不可用的结果（docs/06 调研记录 6.2）。
         """
         try:
             safe_zone = float(self.safe_zone_var.get())
@@ -695,7 +699,7 @@ class IcoGeneratorApp:
     # ---------------- 质量提示 ----------------
 
     def _refresh_warnings(self) -> None:
-        """按级别给出质量提示（调研要点 2、8；分级化见 docs/09 要点 5.1）。
+        """按级别给出质量提示（调研要点 2、8；分级化见 docs/06 调研记录 5.1）。
 
         同类项目对这两点全部静默处理，导致用户拿到模糊/不透明图标却不知原因。
         实测：16px 源图生成的 256 层比 256px 源图大 20 倍却更模糊；
@@ -1013,7 +1017,7 @@ class IcoGeneratorApp:
         self.result_label.configure(text="")
 
     def show_readability(self) -> None:
-        """按真实像素展示 16/32/48 的生成结果（docs/09 要点 6.1）。
+        """按真实像素展示 16/32/48 的生成结果（docs/06 调研记录 6.1）。
 
         主预览区为了看得清会把图放大，用户因此看不到小尺寸下的真实观感。
         这里按**实际像素**渲染，同时给一份 4 倍最近邻放大图供细看——

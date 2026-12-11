@@ -1,0 +1,6 @@
+include THIRD_PARTY_NOTICES.txt
+recursive-include licenses *.txt
+recursive-include examples *.png *.md
+recursive-include docs/assets *.png *.gif
+include scripts/run_regressions.py
+include packaging/requirements-build.txt

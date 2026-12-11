@@ -19,7 +19,7 @@ mstile、manifest.json 等物料，却没有一个把它们整合成「一次生
     browserconfig.xml                  Windows 磁贴配置
     manifest.json                      PWA Web App Manifest
     site-icon.html                     可直接粘贴的 HTML 引用片段
-    MANIFEST.txt                       本包的自说明清单（docs/09 要点 5.3）
+    MANIFEST.txt                       本包的自说明清单（docs/06 调研记录 5.3）
 
 尺寸取值依据多份格式资料的交叉验证（详见调研报告要点 3）。
 """
@@ -309,7 +309,7 @@ def build_manifest_text(
 ) -> str:
     """生成物料包内的 MANIFEST.txt。
 
-    借鉴来源（docs/09 要点 5.3）：favigen 的应用图标包内嵌 README，
+    借鉴来源（docs/06 调研记录 5.3）：favigen 的应用图标包内嵌 README，
     localkit 的构建产物额外写一份 receipt.txt。物料包脱离生成环境后，
     接收方需要知道每个文件是干什么的、用什么参数生成的——这份清单就是物料包的
     自说明文件，也是排查「为什么我的图标不透明」时的第一手资料。
