@@ -19,6 +19,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -966,7 +967,7 @@ class IcoGenHandler(BaseHTTPRequestHandler):
                 if started:
                     message = "定时上传已启动"
                 elif queue_status.get("stopping"):
-                    message = "定时上传正在停止，当前上传完成后请重试"
+                    message = "定时上传正在停止，将在当前上传完成后自动启动"
                 else:
                     message = "定时上传已在运行"
             elif action == "stop":

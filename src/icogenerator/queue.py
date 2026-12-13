@@ -36,6 +36,8 @@ class UploadQueue:
         self._inflight = set()
         self._worker_stop: Optional[threading.Event] = None
         self._worker: Optional[threading.Thread] = None
+        # 旧线程收尾期间收到的启动/重启请求：由它在退出时接续启动替代线程
+        self._resume_requested = False
         self._last_run: float = 0.0
         self._last_error: str = ""
         self._stats = {"uploaded": 0, "failed": 0, "skipped": 0}
@@ -47,11 +49,13 @@ class UploadQueue:
         with self._lifecycle_lock:
             worker = self._worker
             stop_event = self._worker_stop
+            resume_pending = self._resume_requested
         alive = worker is not None and worker.is_alive()
         with self._lock:
             return {
                 "running": alive and not (stop_event is not None and stop_event.is_set()),
                 "stopping": alive and stop_event is not None and stop_event.is_set(),
+                "resume_pending": resume_pending,
                 "inflight": sorted(self._inflight),
                 "last_run_epoch": self._last_run,
                 "last_error": self._last_error,
@@ -205,19 +209,30 @@ class UploadQueue:
                 if self._worker is threading.current_thread():
                     self._worker = None
                     self._worker_stop = None
+                resume = self._resume_requested
+                self._resume_requested = False
+            if resume:
+                LOGGER.info("按收尾期间的启动请求接续重启定时上传")
+                self.start()
             LOGGER.info("定时上传线程已退出")
 
     def start(self) -> bool:
         """启动定时上传线程。
 
         Returns:
-            是否成功启动（已运行、停止中或未启用时返回 False）。
+            是否已启动新线程。已在运行时返回 False；旧线程仍在收尾（单次
+            上传尚未结束）时同样返回 False，但会登记接续请求，由旧线程退出
+            时启动替代线程，使「重启」意图不会因等待超时而丢失。
         """
         if not self.config.scheduler.enabled:
             LOGGER.info("定时上传未启用")
             return False
         with self._lifecycle_lock:
-            if self._worker is not None and self._worker.is_alive():
+            worker = self._worker
+            if worker is not None and worker.is_alive():
+                if self._worker_stop is not None and self._worker_stop.is_set():
+                    self._resume_requested = True
+                    LOGGER.info("定时上传线程正在收尾，已登记接续启动请求")
                 return False
             stop_event = threading.Event()
             self._worker_stop = stop_event
@@ -231,11 +246,13 @@ class UploadQueue:
         """停止定时上传线程。
 
         超时后保留仍存活的 worker 引用，状态会显示为 stopping；在当前单次
-        上传完成前不会启动替代 worker，避免并行上传。
+        上传完成前不会启动替代 worker，避免并行上传。显式停止会同时取消
+        收尾期间登记的接续请求。
         """
         with self._lifecycle_lock:
             stop_event = self._worker_stop
             worker = self._worker
+            self._resume_requested = False
         if stop_event is not None:
             with self._lock:
                 stop_event.set()
@@ -246,7 +263,7 @@ class UploadQueue:
                 self._worker = None
                 self._worker_stop = None
 
-    def restart(self) -> bool:
+    def restart(self, timeout: float = 5.0) -> bool:
         """按最新配置重启调度（管理后台改配置后调用）。"""
-        self.stop()
+        self.stop(timeout)
         return self.start()

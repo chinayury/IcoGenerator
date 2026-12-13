@@ -18,6 +18,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from PIL import Image, ImageChops
+import icogenerator
 from icogenerator.config import AppConfig, SecurityConfig, load_config, save_config
 from icogenerator.core.assets import build_site_assets, build_zip_bytes, merge_manifest
 from icogenerator.core.errors import IcogenError, ImageTooLargeError, StorageConfigError, StorageError, StorageQuotaError
@@ -27,6 +28,68 @@ from icogenerator.core.quality import _audit_frame, quality_hints, visibility_hi
 from icogenerator.queue import UploadQueue
 from icogenerator.server import IcoGenHandler, IcoGenServer, _is_loopback_host, _parse_bool_field
 from icogenerator.storage import ArtifactRecord, LocalStore, atomic_write_export, validate_export_target
+
+
+def _undefined_names(path: Path) -> list:
+    """列出模块里被引用却从未绑定的名字（例如漏写的 import）。"""
+    import builtins
+    import symtable
+
+    table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
+
+    def bound(symbols, *flags) -> set:
+        return {
+            symbol.get_name() for symbol in symbols
+            if any(getattr(symbol, "is_" + flag)() for flag in flags)
+        }
+
+    module_bound = bound(table.get_symbols(), "assigned", "imported", "namespace")
+    found = set()
+
+    def visit(current, enclosing) -> None:
+        for symbol in current.get_symbols():
+            name = symbol.get_name()
+            if (not symbol.is_referenced() or symbol.is_assigned() or symbol.is_parameter()
+                    or symbol.is_imported() or symbol.is_namespace()):
+                continue
+            if name.startswith("__") and name.endswith("__"):
+                continue  # 编译器隐式提供的名字（__class__、__classdict__ 等）
+            if hasattr(builtins, name):
+                continue
+            if symbol.is_free():
+                if not any(name in scope for scope in enclosing):
+                    found.add(name)
+            elif current.get_type() == "module" or symbol.is_global():
+                if name not in module_bound:
+                    found.add(name)
+        scope = bound(current.get_symbols(), "assigned", "parameter", "imported")
+        for child in current.get_children():
+            visit(child, enclosing + [scope])
+
+    visit(table, [])
+    return sorted(found)
+
+
+# 一次漏写的 import 曾让字符串形式的 frame 字段在三个生成接口上变成 500；
+# 这里对全部发布模块做静态兜底，同类问题在回归阶段即失败。
+with tempfile.TemporaryDirectory() as tmp:
+    leaky = Path(tmp) / "leaky.py"
+    leaky.write_text("def parse(value):\n    return re.fullmatch(r'\\d+', value)\n", encoding="utf-8")
+    assert _undefined_names(leaky) == ["re"], "undefined-name scanner missed a missing import"
+    clean = Path(tmp) / "clean.py"
+    clean.write_text(
+        "import re\n\n\ndef parse(value):\n    return re.fullmatch(r'\\d+', value) is not None\n\n\n"
+        "class Holder:\n    def __init__(self):\n        self.ok = parse\n"
+        "        self.total = sum(int(part) for part in re.findall(r'\\d+', 'a1b22'))\n",
+        encoding="utf-8",
+    )
+    assert _undefined_names(clean) == []
+_sources = sorted(Path(icogenerator.__file__).parent.rglob("*.py")) + [
+    Path(__file__), *sorted((Path(__file__).resolve().parent.parent / "packaging").glob("*.py")),
+]
+for _source in _sources:
+    _undefined = _undefined_names(_source)
+    assert not _undefined, f"{_source.name} 引用了未定义的名字：{_undefined}"
 
 result = subprocess.run(
     [sys.executable, "-m", "icogenerator.cli", "convert", "missing.png", "--dry-run", "-s", "16,bad"],
@@ -248,6 +311,81 @@ with tempfile.TemporaryDirectory() as tmp:
     assert corrupt_store._read_index() == []
     corrupt_store.index_path.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
     assert corrupt_store._read_index() == []
+    corrupt_store.index_path.write_bytes(b"\xff\xfe\x00not-utf8")
+    assert corrupt_store._read_index() == []
+    assert len(list(corrupt_store.meta_dir.glob("index.corrupt-*.json"))) >= 1
+
+    # 索引读写失败 ≠ 索引损坏：读不到必须报错中止，绝不能当成空索引后覆盖
+    io_store = LocalStore(root / "io-index")
+    kept = [io_store.save_bytes(f"keep-{i}".encode(), f"keep-{i}.ico") for i in range(3)]
+    index_before = io_store.index_path.read_bytes()
+    real_read_text = Path.read_text
+    def denied_read_text(self, *args, **kwargs):
+        if self.name == "index.json":
+            raise PermissionError(13, "simulated sharing violation")
+        return real_read_text(self, *args, **kwargs)
+    with patch.object(Path, "read_text", denied_read_text):
+        for label, action in (
+            ("save", lambda: io_store.save_bytes(b"new", "new.ico")),
+            ("bundle", lambda: io_store.save_bundle(b"PK\x05\x06new")),
+            ("list", lambda: io_store.list_artifacts()),
+            ("stats", lambda: io_store.stats()),
+            ("pending", lambda: io_store.pending_artifacts()),
+            ("get", lambda: io_store.get_artifact(kept[0].artifact_id)),
+            ("update", lambda: io_store.update_status(kept[0].artifact_id, upload_status="uploaded")),
+            ("prune", lambda: io_store.prune(keep_last=1)),
+            ("delete", lambda: io_store.delete_artifact(kept[0].artifact_id)),
+        ):
+            try:
+                action()
+            except StorageError as exc:
+                assert "元数据索引" in exc.message, (label, exc.message)
+            else:
+                raise AssertionError(f"index read failure was swallowed by {label}")
+    assert io_store.index_path.read_bytes() == index_before
+    assert [r.artifact_id for r in io_store.list_artifacts()] == [r.artifact_id for r in reversed(kept)]
+    assert len(list(io_store.icons_dir.glob("*.ico"))) == 3
+    assert not list(io_store.meta_dir.glob("index.corrupt-*.json"))
+
+    # 登记失败即回滚本次新建的文件；同名同内容的覆盖不误删既有文件
+    rollback_store = LocalStore(root / "rollback")
+    rollback_store.save_bytes(b"same", "same.ico")
+    same_record = rollback_store.save_bytes(b"same", "same.ico")
+    assert same_record.filename.startswith("same-") and same_record.filename != "same.ico"
+    index_before = rollback_store.index_path.read_bytes()
+    with patch.object(LocalStore, "_write_index", side_effect=OSError(28, "simulated disk full")):
+        for label, action in (
+            ("icon", lambda: rollback_store.save_bytes(b"fresh", "fresh.ico")),
+            ("bundle", lambda: rollback_store.save_bundle(b"PK\x05\x06fresh")),
+            ("same-content overwrite", lambda: rollback_store.save_bytes(b"same", "same.ico")),
+        ):
+            try:
+                action()
+            except StorageError as exc:
+                assert "元数据索引" in exc.message, (label, exc.message)
+            else:
+                raise AssertionError(f"index write failure was swallowed by {label}")
+    assert rollback_store.index_path.read_bytes() == index_before
+    assert sorted(p.name for p in rollback_store.icons_dir.glob("*")) == sorted(["same.ico", same_record.filename])
+    assert not list(rollback_store.bundles_dir.glob("*.zip"))
+
+    # 同一秒内的同名压缩包不得互相覆盖
+    collision_store = LocalStore(root / "collision")
+    with patch("icogenerator.storage.time.time", return_value=1_800_000_000.0):
+        bundles = [
+            collision_store.save_bundle(b"PK\x05\x06" + body, base_name="icons")
+            for body in (b"one", b"two", b"three")
+        ]
+        again = collision_store.save_bundle(b"PK\x05\x06one", base_name="icons")
+    assert [r.filename for r in bundles] == [
+        "icons.zip", "icons-1800000000.zip", "icons-1800000000-2.zip",
+    ]
+    assert [collision_store.read_artifact_bytes(r.artifact_id) for r in bundles] == [
+        b"PK\x05\x06one", b"PK\x05\x06two", b"PK\x05\x06three",
+    ]
+    assert again.filename == "icons-1800000000-3.zip"
+    assert collision_store.stats()["count"] == 4
+    assert len(list(collision_store.bundles_dir.glob("*.zip"))) == 4
 
     config = AppConfig()
     config.scheduler.enabled = False
@@ -304,10 +442,75 @@ with tempfile.TemporaryDirectory() as tmp:
     lifecycle_status = lifecycle_queue.status()
     assert lifecycle_status["running"] is False
     assert lifecycle_status["stopping"] is True
+    assert lifecycle_status["resume_pending"] is False
     assert lifecycle_queue.start() is False
+    assert lifecycle_queue.status()["resume_pending"] is True
     lifecycle_release.set()
     old_worker.join(5)
     assert lifecycle_queue.status()["stopping"] is False
+    lifecycle_queue.stop(timeout=0.01)
+    assert lifecycle_queue.status()["resume_pending"] is False
+
+    # 重启补偿：stop() 等不到收尾时，启动请求由旧线程退出时接续执行
+    def stalled_queue(name):
+        stalled = UploadQueue(LocalStore(root / name), AppConfig())
+        stalled.config.storage.enabled = True
+        stalled.config.scheduler.enabled = True
+        entered, release, fired = threading.Event(), threading.Event(), []
+        def stalled_upload(cancel_event=None):
+            entered.set()
+            release.wait(5)
+            return {"ok": True, "message": "stalled", "uploaded": 0, "failed": 0}
+        stalled.upload_pending = stalled_upload
+        stop_event = threading.Event()
+        real_wait = stop_event.wait
+        def wait_once(timeout=None):
+            if not fired:
+                fired.append(True)
+                return False
+            return real_wait(timeout)
+        stop_event.wait = wait_once
+        thread = threading.Thread(target=lambda: stalled._loop(stop_event), daemon=True)
+        stalled._worker, stalled._worker_stop = thread, stop_event
+        thread.start()
+        assert entered.wait(2)
+        return stalled, thread, release
+
+    def wait_until(predicate, timeout=5.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    resumed, thread, release = stalled_queue("resume")
+    assert resumed.restart(timeout=0.05) is False
+    assert resumed.status()["stopping"] is True
+    assert resumed.status()["resume_pending"] is True
+    release.set()
+    assert wait_until(lambda: resumed.status()["running"]), "restart request was lost after a stop timeout"
+    thread.join(5)
+    assert resumed.status()["resume_pending"] is False
+    resumed.stop()
+    assert resumed.status()["running"] is False
+
+    cancelled, thread, release = stalled_queue("resume-cancelled")
+    cancelled.restart(timeout=0.05)
+    cancelled.stop(timeout=0.01)
+    assert cancelled.status()["resume_pending"] is False
+    release.set()
+    thread.join(5)
+    assert cancelled.status()["running"] is False
+
+    disabled, thread, release = stalled_queue("resume-disabled")
+    disabled.restart(timeout=0.05)
+    disabled.config.scheduler.enabled = False
+    release.set()
+    thread.join(5)
+    assert disabled.status()["running"] is False
+    assert disabled.status()["resume_pending"] is False
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -812,6 +1015,47 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert ImageChops.difference(preview, actual).getbbox() is None
         status, _ = _http_json(opener, origin, "/api/generate", {**generate_payload, "trim": "maybe"})
         assert status == 400
+
+        # 动图帧号以字符串传入时走同一解析分支；三个生成接口都不得因解析失败变成 500
+        animation_frames = [
+            Image.new("RGB", (48, 24), color) for color in ((255, 0, 0), (0, 0, 255))
+        ]
+        animation = io.BytesIO()
+        animation_frames[0].save(
+            animation, format="GIF", save_all=True, append_images=animation_frames[1:],
+            duration=100, loop=0,
+        )
+        animated_payload = {
+            **generate_payload,
+            "image_base64": base64.b64encode(animation.getvalue()).decode("ascii"),
+            "sizes": [32],
+            "fit_mode": "cover",
+            "padding": 0,
+        }
+        red, blue = (255, 0, 0, 255), (0, 0, 255, 255)
+        def frame_pixel(ico_bytes):
+            with Image.open(io.BytesIO(ico_bytes)) as icon:
+                return icon.ico.getimage((32, 32)).convert("RGBA").getpixel((16, 16))
+        for text, expected in (("0", red), (" 1 ", blue), ("+1", blue), ("-3", red), ("9", blue)):
+            status, body = _http_json(opener, origin, "/api/generate", {**animated_payload, "frame": text})
+            assert status == 200, (text, body[:200])
+            assert frame_pixel(base64.b64decode(json.loads(body)["ico_base64"])) == expected, text
+        status, body = _http_json(opener, origin, "/api/generate", {**animated_payload, "frame": 1})
+        assert json.loads(body)["ico_base64"] == json.loads(
+            _http_json(opener, origin, "/api/generate", {**animated_payload, "frame": "1"})[1]
+        )["ico_base64"]
+        status, body = _http_json(opener, origin, "/api/bundle", {**animated_payload, "frame": "1"})
+        assert status == 200 and body[:2] == b"PK", body[:200]
+        with ZipFile(io.BytesIO(body)) as archive:
+            assert frame_pixel(archive.read("icon_32x32.ico")) == blue
+        status, body = _http_json(opener, origin, "/api/site-assets", {**animated_payload, "frame": "1"})
+        assert status == 200 and body[:2] == b"PK", body[:200]
+        with ZipFile(io.BytesIO(body)) as archive:
+            assert frame_pixel(archive.read("favicon.ico")) == blue
+        for route in ("/api/generate", "/api/bundle", "/api/site-assets"):
+            for bad in ("abc", "1.5", ""):
+                status, body = _http_json(opener, origin, route, {**animated_payload, "frame": bad})
+                assert status == 400 and b"frame" in body, (route, bad, status, body[:200])
     finally:
         server.stop()
 

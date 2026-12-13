@@ -288,43 +288,120 @@ class LocalStore:
 
     @_synchronized
     def _read_index(self) -> List[ArtifactRecord]:
-        if not self.index_path.exists():
-            return []
+        """读取全部元数据记录。
+
+        内容损坏（非法 JSON / 非数组 / 非 UTF-8）沿用历史行为：备份后重建。
+        读写失败（权限、文件被占用、磁盘故障）则抛 ``StorageError``——读不到
+        不等于没有记录，返回空列表会让随后的写入用单条记录覆盖整个索引，
+        已有产物全部失联。
+        """
         try:
+            if not self.index_path.exists():
+                return []
             raw = self.index_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            return self._rebuild_corrupt_index(exc)
+        except OSError as exc:
+            raise StorageError(
+                f"无法读取元数据索引（{exc}）",
+                hint="请检查输出目录的访问权限与磁盘状态后重试；索引文件未被改动",
+            ) from exc
+
+        try:
             data = json.loads(raw) if raw.strip() else []
             if not isinstance(data, list):
                 raise ValueError("元数据格式错误")
-            records: List[ArtifactRecord] = []
-            invalid = 0
-            for item in data:
-                try:
-                    records.append(ArtifactRecord.from_dict(item))
-                except (TypeError, ValueError) as exc:
-                    invalid += 1
-                    LOGGER.warning("跳过畸形元数据记录：%s", exc)
-            if invalid:
-                LOGGER.warning("元数据索引包含 %d 条非法记录，已跳过", invalid)
-            return records
-        except (OSError, ValueError) as exc:
-            # 元数据损坏不应阻断使用：备份后重建
-            LOGGER.error("元数据损坏，已备份并重建：%s", exc)
+        except ValueError as exc:
+            return self._rebuild_corrupt_index(exc)
+
+        records: List[ArtifactRecord] = []
+        invalid = 0
+        for item in data:
             try:
-                if self.index_path.exists():
-                    shutil.copy2(
-                        self.index_path,
-                        self.meta_dir / f"index.corrupt-{int(time.time())}.json",
-                    )
-            except OSError:
-                pass
-            return []
+                records.append(ArtifactRecord.from_dict(item))
+            except (TypeError, ValueError) as exc:
+                invalid += 1
+                LOGGER.warning("跳过畸形元数据记录：%s", exc)
+        if invalid:
+            LOGGER.warning("元数据索引包含 %d 条非法记录，已跳过", invalid)
+        return records
+
+    def _rebuild_corrupt_index(self, exc: Exception) -> List[ArtifactRecord]:
+        """元数据内容损坏不应阻断使用：备份原文件后从空索引继续。"""
+        LOGGER.error("元数据损坏，已备份并重建：%s", exc)
+        try:
+            if self.index_path.exists():
+                shutil.copy2(
+                    self.index_path,
+                    self.meta_dir / f"index.corrupt-{int(time.time())}.json",
+                )
+        except OSError:
+            pass
+        return []
 
     @_synchronized
     def _write_index(self, records: List[ArtifactRecord]) -> None:
         # 控制文件体积：保留最近 N 条
         trimmed = records[-MAX_METADATA_ENTRIES:]
         payload = json.dumps([r.to_dict() for r in trimmed], indent=2, ensure_ascii=False)
-        _atomic_write_bytes(self.index_path, payload.encode("utf-8"))
+        try:
+            _atomic_write_bytes(self.index_path, payload.encode("utf-8"))
+        except OSError as exc:
+            raise StorageError(
+                f"无法写入元数据索引（{exc}）",
+                hint="请检查磁盘剩余空间与输出目录权限后重试",
+            ) from exc
+
+    def _register(
+        self, record: ArtifactRecord, written: Path, *, created: bool
+    ) -> ArtifactRecord:
+        """把刚落盘的产物登记进索引；登记失败即回滚本次新建的文件。
+
+        产物文件与元数据必须同生同灭：只写文件不登记会留下不计配额、
+        管理台也看不到的失联文件。``created=False`` 表示覆盖了同名同内容的
+        既有文件（可能有其他记录指向它），此时保留文件不动。
+        """
+        try:
+            records = self._read_index()
+            records.append(record)
+            self._write_index(records)
+        except (OSError, StorageError) as exc:
+            if created:
+                try:
+                    written.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.error("回滚产物文件失败，已留下未登记文件：%s", written)
+            message = exc.message if isinstance(exc, StorageError) else f"无法写入元数据索引（{exc}）"
+            outcome = f"已回滚 {written.name}" if created else f"{written.name} 按原内容保留"
+            raise StorageError(
+                f"{message}；{outcome}",
+                hint="本次产物未登记，原有记录未被改动；请检查磁盘空间或目录权限后重试",
+            ) from exc
+        LOGGER.info("已保存制品 %s (%d 字节)", record.filename, record.size)
+        return record
+
+    def _bundle_target(self, name: str) -> Path:
+        """为压缩包挑一个不与现有文件重名的落盘路径。
+
+        历史行为：同名时追加秒级时间戳。同一秒内再次碰撞（批量转换、并发
+        请求）时旧实现会覆盖上一个包，这里改为继续追加序号。
+        """
+        target = self._safe_path(self.bundles_dir, name)
+        if not target.exists():
+            return target
+        stem, ext = target.stem, target.suffix
+        stamped = f"{stem}-{int(time.time())}"
+        candidate = self._safe_path(self.bundles_dir, f"{stamped}{ext}")
+        serial = 1
+        while candidate.exists():
+            serial += 1
+            if serial > 1000:
+                raise StorageError(
+                    "无法为压缩包分配不重复的文件名",
+                    hint="请更换文件名，或清理输出目录下的 bundles 子目录",
+                )
+            candidate = self._safe_path(self.bundles_dir, f"{stamped}-{serial}{ext}")
+        return candidate
 
     @_synchronized
     def _check_capacity(self, incoming_bytes: int) -> None:
@@ -384,6 +461,8 @@ class LocalStore:
             digest = hashlib.sha256(data).hexdigest()[:8]
             target = self._safe_path(self.icons_dir, f"{stem}-{digest}{ext}")
 
+        # 哈希后缀同名时内容必相同，覆盖是安全的；回滚时只清理本次新建的文件
+        created = not target.exists()
         self._check_capacity(len(data))
         try:
             _atomic_write_bytes(target, data)
@@ -402,11 +481,7 @@ class LocalStore:
             upload_status="pending",
         )
 
-        records = self._read_index()
-        records.append(record)
-        self._write_index(records)
-        LOGGER.info("已保存制品 %s (%d 字节)", record.filename, record.size)
-        return record
+        return self._register(record, target, created=created)
 
     @_synchronized
     def save_bundle(
@@ -420,12 +495,7 @@ class LocalStore:
             raise StorageError("拒绝保存空压缩包")
 
         name = sanitize_filename(f"{base_name}.zip", default="icons.zip")
-        target = self._safe_path(self.bundles_dir, name)
-        if target.exists():
-            stem, ext = target.stem, target.suffix
-            target = self._safe_path(
-                self.bundles_dir, f"{stem}-{int(time.time())}{ext}"
-            )
+        target = self._bundle_target(name)
 
         self._check_capacity(len(data))
         try:
@@ -443,11 +513,7 @@ class LocalStore:
             fit_mode="bundle",
             upload_status="pending",
         )
-        records = self._read_index()
-        records.append(record)
-        self._write_index(records)
-        LOGGER.info("已保存打包文件 %s (%d 字节)", record.filename, record.size)
-        return record
+        return self._register(record, target, created=True)
 
     # ---------------- 读取 ----------------
 
