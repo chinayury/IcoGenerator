@@ -250,7 +250,10 @@ class S3Uploader:
     def verify_connection(self) -> Dict[str, Any]:
         """连通性自检（管理后台「测试连接」按钮）。
 
-        用一个 1 字节的探测对象写入并随后尝试删除；
+        向 ``{prefix}/{日期}/.icogen-connection-probe`` 写入一个 4 字节探测对象，
+        用于验证 endpoint / bucket / 密钥的写权限。**探测对象不会自动删除**：
+        删除需要额外的签名请求，而失败时反而更难判断根因；该对象极小且固定
+        命名，重复测试会覆盖同一个键，不会累积。
         失败不影响主流程，仅返回诊断信息。
         """
         probe_name = ".icogen-connection-probe"

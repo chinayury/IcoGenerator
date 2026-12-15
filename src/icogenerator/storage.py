@@ -380,6 +380,25 @@ class LocalStore:
         LOGGER.info("已保存制品 %s (%d 字节)", record.filename, record.size)
         return record
 
+    def _serial_target(self, target: Path) -> Path:
+        """为一个已被占用的路径追加序号，直到找到空位。
+
+        供图标与压缩包共用：保证「一条记录对应一个文件」，删除任一记录
+        不会连带破坏其他记录。序号上限防止极端情况下无限循环。
+        """
+        stem, ext = target.stem, target.suffix
+        serial = 1
+        candidate = target
+        while candidate.exists():
+            serial += 1
+            if serial > 1000:
+                raise StorageError(
+                    f"无法为产物分配不重复的文件名：{target.name}",
+                    hint="请更换文件名，或清理输出目录下的同名文件后重试",
+                )
+            candidate = self._safe_path(target.parent, f"{stem}-{serial}{ext}")
+        return candidate
+
     def _bundle_target(self, name: str) -> Path:
         """为压缩包挑一个不与现有文件重名的落盘路径。
 
@@ -390,18 +409,9 @@ class LocalStore:
         if not target.exists():
             return target
         stem, ext = target.stem, target.suffix
-        stamped = f"{stem}-{int(time.time())}"
-        candidate = self._safe_path(self.bundles_dir, f"{stamped}{ext}")
-        serial = 1
-        while candidate.exists():
-            serial += 1
-            if serial > 1000:
-                raise StorageError(
-                    "无法为压缩包分配不重复的文件名",
-                    hint="请更换文件名，或清理输出目录下的 bundles 子目录",
-                )
-            candidate = self._safe_path(self.bundles_dir, f"{stamped}-{serial}{ext}")
-        return candidate
+        return self._serial_target(
+            self._safe_path(self.bundles_dir, f"{stem}-{int(time.time())}{ext}")
+        )
 
     @_synchronized
     def _check_capacity(self, incoming_bytes: int) -> None:
@@ -461,7 +471,12 @@ class LocalStore:
             digest = hashlib.sha256(data).hexdigest()[:8]
             target = self._safe_path(self.icons_dir, f"{stem}-{digest}{ext}")
 
-        # 哈希后缀同名时内容必相同，覆盖是安全的；回滚时只清理本次新建的文件
+        # 哈希后缀也已被占用（同内容第三次保存）：不能再复用同一个文件——
+        # 多条记录指向一个文件时，删除其中一条会把其余记录的文件一并删掉。
+        # 与压缩包一致，追加序号保证「一条记录对应一个文件」。
+        if target.exists():
+            target = self._serial_target(target)
+
         created = not target.exists()
         self._check_capacity(len(data))
         try:

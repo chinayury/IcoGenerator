@@ -73,6 +73,9 @@ class BatchFileResult:
     ok: bool = False
     filename: str = ""
     size: int = 0
+    # 本文件实际产出（或预演）的全部字节数：ICO + 附加 PNG + 站点物料包。
+    # size 只记主产物，便于界面展示单个 ICO 的大小。
+    produced_bytes: int = 0
     extra: List[str] = field(default_factory=list)  # 附加产物（PNG / 物料包）描述
     error: str = ""
 
@@ -146,6 +149,7 @@ def convert_batch(
             produced = read_ico_sizes(data)
             item.filename = f"{path.stem}.ico"
             item.size = len(data)
+            item.produced_bytes = len(data)
 
             if options.dry_run:
                 item.ok = True
@@ -162,6 +166,7 @@ def convert_batch(
                 )
                 item.filename = record.filename
                 item.size = record.size
+                item.produced_bytes = record.size
                 item.ok = True
 
             if options.png_sizes:
@@ -173,6 +178,7 @@ def convert_batch(
                         trim=options.trim, trim_margin=options.trim_margin,
                     )
                     if options.dry_run:
+                        item.produced_bytes += len(png_data)
                         item.extra.append(f"PNG {width}x{height} 预演 {len(png_data):,} 字节")
                     else:
                         png_record = store.save_bytes(
@@ -182,6 +188,7 @@ def convert_batch(
                             fit_mode=options.fit_mode,
                             sizes=[f"{width}x{height}"],
                         )
+                        item.produced_bytes += png_record.size
                         item.extra.append(
                             f"{png_record.filename} ({png_record.size:,} 字节)"
                         )
@@ -208,14 +215,12 @@ def convert_batch(
                 bundle_record = store.save_bundle(
                     zip_data, base_name=f"{path.stem}-site-assets"
                 )
+                item.produced_bytes += bundle_record.size
                 item.extra.append(
                     f"站点物料包 {bundle_record.filename} ({bundle_record.size:,} 字节)"
                 )
 
-            if options.dry_run:
-                result.total_bytes += item.size
-            else:
-                result.total_bytes += item.size
+            result.total_bytes += item.produced_bytes
         except IcogenError as exc:
             item.ok = False
             item.error = str(exc)
@@ -233,6 +238,7 @@ def convert_batch(
             "ok": item.ok,
             "filename": item.filename,
             "size": item.size,
+            "produced_bytes": item.produced_bytes,
             "error": item.error,
             "extra": list(item.extra),
         })

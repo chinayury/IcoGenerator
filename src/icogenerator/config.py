@@ -18,6 +18,7 @@ import math
 import os
 import stat
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -578,11 +579,49 @@ def _normalize_loaded_config(config: AppConfig) -> AppConfig:
     return config
 
 
+# 配置文件编码：本程序写 UTF-8；Windows 记事本可能另存为「UTF-8 带 BOM」或
+# 中文环境的 ANSI（GBK）。读取时按此顺序尝试，命中后记录到日志便于排查。
+CONFIG_ENCODINGS = ("utf-8-sig", "gb18030")
+
+
+def _read_config_text(path: Path) -> str:
+    """读取配置文件文本，兼容 BOM 与中文环境 ANSI 编码。
+
+    只做解码，不做 JSON 解析；编码全部失败时抛出 ``UnicodeDecodeError``，
+    由调用方按「内容损坏」处理。
+    """
+    raw = path.read_bytes()
+    for encoding in CONFIG_ENCODINGS:
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if encoding != CONFIG_ENCODINGS[0]:
+            LOGGER.info("配置文件按 %s 解码（非默认编码）：%s", encoding, path)
+        return text
+    raise UnicodeDecodeError("utf-8", raw, 0, min(len(raw), 1), "无法识别的配置编码")
+
+
+def _backup_corrupt_config(path: Path) -> None:
+    """备份无法解析的配置内容，避免随后保存时静默丢失原文。"""
+    try:
+        backup = path.with_name(f"{path.stem}.corrupt-{int(time.time())}{path.suffix}")
+        backup.write_bytes(path.read_bytes())
+        LOGGER.error("配置文件内容损坏，已备份到：%s", backup.name)
+    except OSError as exc:
+        LOGGER.warning("备份损坏配置失败：%s", exc)
+
+
 def load_config(path: Optional[Path] = None) -> AppConfig:
     """加载配置：文件 -> 环境变量 -> 默认值。
 
     配置文件不存在时自动创建默认配置，保证首次启动即可用。加载过程只做
     内存归一化，不改写用户文件；非法类型、枚举或范围回退到安全默认值。
+
+    读取失败（权限、文件被占用、磁盘故障）与内容损坏分开处理：
+    - 读取失败：本次用默认值启动，但**不**在文件里留下任何痕迹；随后的保存
+      会被 ``save_config`` 拒绝，避免用默认值覆盖读不到的用户配置；
+    - 内容损坏：备份原文件后使用默认值，保存可正常覆盖（原文已留档）。
     """
     cfg_path = Path(path) if path else default_config_path()
 
@@ -596,26 +635,53 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
             LOGGER.warning("默认配置写入失败（不影响启动）：%s", exc)
     else:
         try:
-            raw = cfg_path.read_text(encoding="utf-8")
-            data = json.loads(raw) if raw.strip() else {}
-            if not isinstance(data, dict):
-                raise ValueError("配置文件根节点必须是对象")
-            config = _build_dataclass(AppConfig, data)
-        except (OSError, ValueError) as exc:
-            # 配置损坏不能导致程序无法启动
-            LOGGER.error("配置文件解析失败，改用默认配置：%s", exc)
+            raw = _read_config_text(cfg_path)
+        except OSError as exc:
+            # 读不到不等于没有配置：不能把默认值当成用户的配置。
+            LOGGER.error(
+                "无法读取配置文件（%s），本次使用默认配置；文件未被改动，保存操作将被拒绝", exc
+            )
+            config = _default_config()
+        except UnicodeDecodeError as exc:
+            _backup_corrupt_config(cfg_path)
+            LOGGER.error("配置文件编码无法识别，改用默认配置：%s", exc)
             config = _default_config()
         else:
-            if not config.output_dir:
-                config.output_dir = _default_output_dir()
+            try:
+                data = json.loads(raw) if raw.strip() else {}
+                if not isinstance(data, dict):
+                    raise ValueError("配置文件根节点必须是对象")
+                config = _build_dataclass(AppConfig, data)
+            except ValueError as exc:
+                # 内容损坏不能导致程序无法启动，但原文必须先留档
+                _backup_corrupt_config(cfg_path)
+                LOGGER.error("配置文件解析失败，改用默认配置：%s", exc)
+                config = _default_config()
+            else:
+                if not config.output_dir:
+                    config.output_dir = _default_output_dir()
 
     _apply_env_overrides(config)
     return _normalize_loaded_config(config)
 
 
 def save_config(config: AppConfig, path: Optional[Path] = None) -> Path:
-    """保存配置到磁盘（原子写 + 权限收紧）。"""
+    """保存配置到磁盘（原子写 + 权限收紧）。
+
+    写之前先确认目标文件当前可读：读不到就拒绝覆盖——否则「读取失败 →
+    用默认值启动 → 管理台随手保存」会把用户的完整配置清成默认值。
+    """
     cfg_path = Path(path) if path else default_config_path()
+
+    if cfg_path.exists():
+        try:
+            cfg_path.read_bytes()
+        except OSError as exc:
+            raise StorageConfigError(
+                f"配置文件当前不可读，已拒绝覆盖：{cfg_path}（{exc}）",
+                hint="请检查文件权限或是否被其他程序占用后重试；现有配置未被改动",
+            ) from exc
+
     content = json.dumps(config.to_json_dict(), indent=2, ensure_ascii=False)
     _secure_write(cfg_path, content)
     LOGGER.info("配置已保存：%s", cfg_path)

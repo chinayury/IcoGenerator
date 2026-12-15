@@ -387,6 +387,47 @@ with tempfile.TemporaryDirectory() as tmp:
     assert collision_store.stats()["count"] == 4
     assert len(list(collision_store.bundles_dir.glob("*.zip"))) == 4
 
+    # 同内容重复保存：每条记录必须独占一个文件，删除其一不得破坏其余
+    shared_store = LocalStore(root / "shared")
+    saved = [shared_store.save_bytes(b"same-bytes", "logo.ico") for _ in range(3)]
+    assert len({r.filename for r in saved}) == 3, [r.filename for r in saved]
+    assert len(list(shared_store.icons_dir.glob("*.ico"))) == 3
+    assert all(shared_store.read_artifact_bytes(r.artifact_id) == b"same-bytes" for r in saved)
+    shared_store.delete_artifact(saved[0].artifact_id)
+    assert [shared_store.read_artifact_bytes(r.artifact_id) for r in saved[1:]] == [
+        b"same-bytes", b"same-bytes",
+    ]
+    assert shared_store.stats()["count"] == 2
+
+    # 批量汇总字节必须等于实际落盘的产物字节（ICO + PNG + 物料包）
+    from icogenerator.batch import BatchOptions, convert_batch
+    batch_root = root / "batch"
+    batch_src = batch_root / "src"
+    batch_src.mkdir(parents=True)
+    source = batch_src / "logo.png"
+    Image.new("RGBA", (256, 256), (10, 20, 30, 255)).save(source)
+    batch_store = LocalStore(batch_root / "out")
+    batch_result = convert_batch(batch_store, [source], BatchOptions(
+        sizes=[(16, 16), (32, 32)], png_sizes=[(64, 64)], site_assets=True,
+    ))
+    item = batch_result.files[0]
+    assert item.ok and item.extra, item
+    assert item.produced_bytes > item.size, (item.size, item.produced_bytes)
+    on_disk = sum(
+        p.stat().st_size
+        for folder in (batch_store.icons_dir, batch_store.bundles_dir)
+        for p in folder.rglob("*") if p.is_file()
+    )
+    assert batch_result.total_bytes == on_disk, (batch_result.total_bytes, on_disk)
+    # 预演不得写盘，但同样按全部产物累计
+    dry_store = LocalStore(batch_root / "dry")
+    dry_result = convert_batch(dry_store, [source], BatchOptions(
+        sizes=[(16, 16), (32, 32)], png_sizes=[(64, 64)], dry_run=True,
+    ))
+    assert dry_result.total_bytes == dry_result.files[0].produced_bytes
+    assert dry_result.total_bytes > dry_result.files[0].size
+    assert not list(dry_store.icons_dir.rglob("*"))
+
     config = AppConfig()
     config.scheduler.enabled = False
     queue = UploadQueue(store, config)
@@ -705,6 +746,58 @@ with tempfile.TemporaryDirectory() as tmp:
     fail_closed_queue = UploadQueue(LocalStore(root / "fail-closed"), fail_closed)
     assert fail_closed_queue.start() is False
     fail_closed.validate()
+
+# 配置读取失败不得静默覆盖用户配置；BOM / ANSI 编码必须能正常读取。
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    config_path = root / "encoding-config.json"
+    payload = {
+        "output_dir": str(root / "输出"),
+        "port": 9100,
+        "storage": {"endpoint": "https://oss.example", "bucket": "my-bucket"},
+    }
+
+    # Windows 记事本「UTF-8 带 BOM」
+    config_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    assert load_config(config_path).port == 9100
+    # 中文环境 ANSI（GBK）
+    config_path.write_bytes(json.dumps(payload, ensure_ascii=False).encode("gb18030"))
+    assert load_config(config_path).port == 9100
+    assert load_config(config_path).storage.bucket == "my-bucket"
+    # 本程序写出的文件始终是不带 BOM 的 UTF-8
+    save_config(load_config(config_path), config_path)
+    assert not config_path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    # 读取失败：本次用默认值启动，但保存必须被拒绝，文件保持原样
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+    before = config_path.read_bytes()
+    real_read_bytes = Path.read_bytes
+
+    def _blocked_read(self, *args, **kwargs):
+        if self == config_path:
+            raise OSError("文件被占用")
+        return real_read_bytes(self, *args, **kwargs)
+
+    with patch.object(Path, "read_bytes", _blocked_read):
+        degraded = load_config(config_path)
+        assert degraded.port == 8765
+        try:
+            save_config(degraded, config_path)
+        except StorageConfigError as exc:
+            assert "拒绝覆盖" in exc.message, exc.message
+        else:
+            raise AssertionError("save overwrote a config that could not be read")
+    assert config_path.read_bytes() == before
+
+    # 内容真损坏：先备份原文，再允许用默认值覆盖
+    config_path.write_text("{ broken json", encoding="utf-8")
+    broken = load_config(config_path)
+    assert broken.port == 8765
+    backups = list(root.glob("encoding-config.corrupt-*.json"))
+    assert len(backups) == 1, backups
+    assert backups[0].read_text(encoding="utf-8") == "{ broken json"
+    save_config(broken, config_path)
+    assert json.loads(config_path.read_text(encoding="utf-8"))["port"] == 8765
 
 # Security configuration and host classification.
 security = SecurityConfig(
