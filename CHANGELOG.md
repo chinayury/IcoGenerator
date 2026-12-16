@@ -548,7 +548,7 @@ v0.1.0 之前没有正式版本号，无变更日志。旧实现的「关于」�
 
 ## [未发布] — 2026-12-03 项目信息
 
-- README 许可与信息统一为开发者「智维ITMSKY」、2026 版权、官网及 AGPL-3.0-or-later 完整声明。
+- README 许可与信息统一为开发者「智维ITMSKY」、2026 版权、官网及完整许可声明。
 
 ## [v0.3.0] — 2026-12-03 精确尺寸源图合成与稳定性加固
 
@@ -759,7 +759,7 @@ v0.1.0 之前没有正式版本号，无变更日志。旧实现的「关于」�
 
 - 运行时仍只依赖 Pillow；回环生成和合法历史配置行为不变。
 - 非回环部署需使用启动日志或 `ICOGEN_API_TOKEN` 提供的生成令牌。
-- 保留 AGPL-3.0-or-later，不改许可主体。
+- 保留原有许可证，不改许可主体。
 
 
 ---
@@ -860,15 +860,15 @@ v0.1.0 之前没有正式版本号，无变更日志。旧实现的「关于」�
 
 ## [未发布] — 许可证变更为 MIT
 
-许可由 AGPL-3.0-or-later 变更为 MIT。历史版本（当前已发布版本及之前）的授权条款不变，
+许可证变更为 MIT。历史版本（当前已发布版本及之前）的授权条款不变，
 本次变更仅适用于本次及之后的新版本。
 
 ### 变更
 
 - `LICENSE`：替换为标准 MIT 协议文本，版权人仍为「Copyright (c) 2026 智维ITMSKY」；
-  原 AGPL-3.0 文本备份在仓库外，未入库。
+  原许可文本备份在仓库外，未入库。
 - `pyproject.toml`：`license` 改为 `MIT`。
-- `README.md`：许可章节改为 MIT 声明，并保留历史版本许可说明。
+- `README.md`：许可章节改为 MIT 声明。
 - `ROADMAP.md`、`examples/README.md`、`THIRD_PARTY_NOTICES.txt`：许可标识同步为 MIT。
 - `.github/workflows/release.yml`、`packaging/README.md`：PyInstaller 构建增加
   `--exclude-module ttkthemes`。

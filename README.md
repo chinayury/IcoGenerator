@@ -206,7 +206,4 @@ SPDX-License-Identifier: MIT
 > 本软件按「原样」提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途适用性和非侵权的担保。
 > 作者或版权持有人不对任何索赔、损害或其他责任负责。
 >
-> 许可变更说明：v0.6.3 及之前的版本以 AGPL-3.0-or-later 发布，其授权条款对该等历史版本继续有效；
-> 本次变更为 MIT 仅适用于本次及之后的新版本。
->
 > 第三方组件许可见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) 与 `licenses/` 目录。
