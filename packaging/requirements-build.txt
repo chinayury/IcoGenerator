@@ -3,6 +3,6 @@ setuptools==80.9.0
 wheel==0.45.1
 pyinstaller==6.22.3
 Pillow==13.0.0
-tkinterdnd2==0.4.2
+tkinterdnd2==0.7.0
 # ttkthemes 刻意不列入：GPL-3.0-or-later，打进可执行文件会让发布产物不再是纯 MIT。
 # 发布构建同时用 --exclude-module ttkthemes 兜底；源码运行可自行安装以启用现代主题。
