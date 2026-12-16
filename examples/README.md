@@ -21,4 +21,4 @@ icogen convert examples/logo.png --site-assets --site-assets-set minimal -o ./ou
 icogen compose examples/icon-sources -s 16,32,48 --dry-run
 ```
 
-这些图形与项目输出物均遵循 `AGPL-3.0-or-later`。
+这些图形与项目输出物均遵循 `MIT`。

@@ -197,10 +197,16 @@ Windows 可执行文件未签名，首次运行可能触发 SmartScreen 提示�
 开发者：智维ITMSKY
 版权：Copyright (C) 2026 智维ITMSKY
 官网：http://www.itmsky.com
-许可证：GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later，见 LICENSE）
-SPDX-License-Identifier: AGPL-3.0-or-later
+许可证：MIT License（见 LICENSE）
+SPDX-License-Identifier: MIT
 
-> 本程序是自由软件：你可以遵照 GNU Affero 通用公共许可证第3版或后续版本的规定，重新分发和/或修改它。
-> 本程序旨在广泛共享，但不提供任何担保；甚至不包含适销性和特定用途适用性的默示保证。详情请参阅 GNU Affero General Public License。
-> 如果你修改本程序并通过网络向公众提供服务（SaaS、Web、API等在线服务），你必须向该服务的使用者提供对应修改后的完整源代码。
-> 你应当随本程序一同收到 GNU Affero General Public License 的副本；如未收到，详见 https://www.gnu.org/licenses/。
+> 本程序以 MIT 许可发布：任何人都可以免费获取、使用、修改、合并、发布、分发、再许可和/或销售本软件的副本，
+> 只需在副本或实质性部分中保留上述版权声明与本许可声明。
+>
+> 本软件按「原样」提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途适用性和非侵权的担保。
+> 作者或版权持有人不对任何索赔、损害或其他责任负责。
+>
+> 许可变更说明：v0.6.3 及之前的版本以 AGPL-3.0-or-later 发布，其授权条款对该等历史版本继续有效；
+> 本次变更为 MIT 仅适用于本次及之后的新版本。
+>
+> 第三方组件许可见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) 与 `licenses/` 目录。

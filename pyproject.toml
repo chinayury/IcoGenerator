@@ -8,7 +8,7 @@ version = "0.6.3"
 description = "多尺寸 ICO 图标生成器：桌面版 GUI + 本地网页版 + 管理控制台"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "licenses/*"]
 authors = [{ name = "IcoGenerator Contributors" }]
 keywords = ["ico", "icon", "favicon", "image", "pillow", "s3"]

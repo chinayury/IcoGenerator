@@ -1,7 +1,7 @@
 IcoGenerator third-party notices
 ================================
 
-IcoGenerator itself is licensed under AGPL-3.0-or-later. The following
+IcoGenerator itself is licensed under the MIT License. The following
 third-party components may be included in binary or source distributions.
 
 Pillow
@@ -14,10 +14,13 @@ tkinterdnd2 (optional desktop dependency)
   Notice: licenses/tkinterdnd2.txt
   Source: https://github.com/Eliav2/tkinterdnd2
 
-ttkthemes (optional desktop dependency)
+ttkthemes (optional desktop dependency; NOT bundled into release binaries)
   License: GPL-3.0-or-later; some themes include additional BSD-like notices
   Notice: licenses/ttkthemes.txt and licenses/GPL-3.0.txt
   Source: https://github.com/RedFantom/ttkthemes
+  Note: release executables are built with --exclude-module ttkthemes so that
+  binary distributions stay MIT-only. Installing ttkthemes from source enables
+  the modern themes and makes that local combination GPL-3.0-or-later.
 
 Python and Tcl/Tk (bundled by PyInstaller or provided by the runtime)
   License: PSF-2.0 and Tcl/Tk license terms

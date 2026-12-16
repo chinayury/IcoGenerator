@@ -857,3 +857,32 @@ v0.1.0 之前没有正式版本号，无变更日志。旧实现的「关于」�
 - 生成算法、API 请求/响应字段与产物字节不变；`produced_bytes` 为新增字段。
 - 仅异常路径与统计口径变化：原先的「静默覆盖用户配置 / 复用同一文件 / 低估汇总字节」
   改为可读错误、独立文件与准确统计。
+
+## [未发布] — 许可证变更为 MIT
+
+许可由 AGPL-3.0-or-later 变更为 MIT。历史版本（当前已发布版本及之前）的授权条款不变，
+本次变更仅适用于本次及之后的新版本。
+
+### 变更
+
+- `LICENSE`：替换为标准 MIT 协议文本，版权人仍为「Copyright (c) 2026 智维ITMSKY」；
+  原 AGPL-3.0 文本备份在仓库外，未入库。
+- `pyproject.toml`：`license` 改为 `MIT`。
+- `README.md`：许可章节改为 MIT 声明，并保留历史版本许可说明。
+- `ROADMAP.md`、`examples/README.md`、`THIRD_PARTY_NOTICES.txt`：许可标识同步为 MIT。
+- `.github/workflows/release.yml`、`packaging/README.md`：PyInstaller 构建增加
+  `--exclude-module ttkthemes`。
+
+### 为什么排除 ttkthemes
+
+`ttkthemes` 为 GPL-3.0-or-later，且被桌面版 `import` 后由 PyInstaller 打进可执行文件。
+若不排除，发布产物是「MIT 代码 + GPL-3.0 代码」的组合作品，二进制不能只按 MIT 分发。
+排除后所有发布产物保持纯 MIT；从源码运行并自行安装 ttkthemes 仍可启用现代主题，
+该本地组合按 GPL-3.0-or-later 处理，`THIRD_PARTY_NOTICES.txt` 已注明。
+
+### 兼容性
+
+- 代码、API、产物字节均不变。
+- 唯一行为差异：发布版桌面 EXE 的界面回退到内置 clam 主题，不再带 arc/adapta 主题。
+
+---

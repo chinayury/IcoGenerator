@@ -79,8 +79,10 @@ jobs:
           python -m pip install --no-deps .
       - name: Build executables
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name IcoGenerator-Desktop --collect-data icogenerator --collect-all tkinterdnd2 --add-data "THIRD_PARTY_NOTICES.txt;." --add-data "licenses;licenses" --distpath release/windows --workpath build/pyinstaller-desktop packaging/pyinstaller_desktop.py
-          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --add-data "THIRD_PARTY_NOTICES.txt;." --add-data "licenses;licenses" --distpath release/windows --workpath build/pyinstaller-cli packaging/pyinstaller_cli.py
+          # --exclude-module ttkthemes：ttkthemes 为 GPL-3.0-or-later，排除后发布产物保持纯 MIT。
+          # 源码安装的用户自行安装 ttkthemes 仍可使用现代主题（desktop.py 有降级分支）。
+          pyinstaller --noconfirm --clean --onefile --windowed --name IcoGenerator-Desktop --collect-data icogenerator --collect-all tkinterdnd2 --exclude-module ttkthemes --add-data "THIRD_PARTY_NOTICES.txt;." --add-data "licenses;licenses" --distpath release/windows --workpath build/pyinstaller-desktop packaging/pyinstaller_desktop.py
+          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --exclude-module ttkthemes --add-data "THIRD_PARTY_NOTICES.txt;." --add-data "licenses;licenses" --distpath release/windows --workpath build/pyinstaller-cli packaging/pyinstaller_cli.py
       - name: Package zip
         shell: pwsh
         run: |
@@ -115,7 +117,8 @@ jobs:
           python -m pip install --no-deps .
       - name: Build executable
         run: |
-          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --add-data "THIRD_PARTY_NOTICES.txt:." --add-data "licenses:licenses" --distpath release/linux --workpath build/pyinstaller-linux packaging/pyinstaller_cli.py
+          # --exclude-module ttkthemes：ttkthemes 为 GPL-3.0-or-later，排除后发布产物保持纯 MIT。
+          pyinstaller --noconfirm --clean --onefile --console --name icogen --collect-data icogenerator --exclude-module ttkthemes --add-data "THIRD_PARTY_NOTICES.txt:." --add-data "licenses:licenses" --distpath release/linux --workpath build/pyinstaller-linux packaging/pyinstaller_cli.py
           cp README.md LICENSE THIRD_PARTY_NOTICES.txt release/linux/
           cp -R licenses release/linux/
           cd release/linux
