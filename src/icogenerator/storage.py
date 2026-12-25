@@ -616,7 +616,8 @@ class LocalStore:
         - 只删除 index 中登记且位于本仓库目录内的文件（路径一律经
           ``_safe_path`` 校验，越界登记直接跳过文件、仅清元数据）；
         - ``.icogen`` 元数据目录永不触碰；
-        - ``dry_run=True`` 只统计不删除，供管理台与 CLI 预演。
+        - ``dry_run=True`` 只统计不删除，但返回的 removed_files / freed_bytes /
+          removed 明细与真实清理一致；不触碰任何文件，也不改写索引。
 
         Returns:
             含 kept / removed_files / removed_entries / freed_bytes / removed 明细。
@@ -638,25 +639,27 @@ class LocalStore:
         removed: List[Dict[str, Any]] = []
         freed = 0
         removed_files = 0
-        if not dry_run:
-            for record in to_remove:
-                base = self.bundles_dir if record.fit_mode == "bundle" else self.icons_dir
-                try:
-                    path = self._safe_path(base, record.filename)
-                except StorageError:
-                    # 登记异常（越界路径）：保留文件，仅清元数据
-                    removed.append({"filename": record.filename, "size": 0})
-                    continue
-                try:
-                    size = path.stat().st_size
+        # 预演与真实清理走同一套统计逻辑：预演只读取大小、不删文件、不写索引，
+        # 否则管理台确认框与 CLI 预演只能报「0 个文件 / 0 字节」且没有明细。
+        for record in to_remove:
+            base = self.bundles_dir if record.fit_mode == "bundle" else self.icons_dir
+            try:
+                path = self._safe_path(base, record.filename)
+            except StorageError:
+                # 登记异常（越界路径）：保留文件，仅清元数据
+                removed.append({"filename": record.filename, "size": 0})
+                continue
+            try:
+                size = path.stat().st_size
+                if not dry_run:
                     path.unlink()
-                    removed_files += 1
-                    freed += size
-                    removed.append({"filename": record.filename, "size": size})
-                except FileNotFoundError:
-                    removed.append({"filename": record.filename, "size": 0})
-                except OSError as exc:
-                    LOGGER.warning("清理产物失败 %s：%s", record.filename, exc)
+                removed_files += 1
+                freed += size
+                removed.append({"filename": record.filename, "size": size})
+            except FileNotFoundError:
+                removed.append({"filename": record.filename, "size": 0})
+            except OSError as exc:
+                LOGGER.warning("清理产物失败 %s：%s", record.filename, exc)
 
         if not dry_run:
             self._write_index(kept)

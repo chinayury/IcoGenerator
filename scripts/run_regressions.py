@@ -302,6 +302,35 @@ with tempfile.TemporaryDirectory() as tmp:
     assert mixed_store.update_status(first.artifact_id, upload_status="uploaded") is not None
     assert len(mixed_store.pending_artifacts()) == 2
     assert mixed_store.prune(keep_last=1, dry_run=True)["removed_entries"] == 2
+
+    # prune 预演必须给出与真实清理一致的明细（文件数 / 字节数 / 逐条清单），
+    # 且不删除文件、不改写索引；缺失文件按 0 字节列出。
+    preview_store = LocalStore(root / "prune-preview")
+    oldest = preview_store.save_bytes(b"old", "old.ico")
+    middle = preview_store.save_bytes(b"mid" * 10, "mid.ico")
+    newest = preview_store.save_bytes(b"new", "new.ico")
+    (preview_store.icons_dir / "mid.ico").unlink()
+    index_before = preview_store.index_path.read_bytes()
+    preview = preview_store.prune(keep_last=1, dry_run=True)
+    assert preview["dry_run"] is True and preview["kept"] == 1
+    assert preview["removed_entries"] == 2
+    assert preview["removed_files"] == 1
+    assert preview["freed_bytes"] == len(b"old")
+    assert [(item["filename"], item["size"]) for item in preview["removed"]] == [
+        ("old.ico", len(b"old")), ("mid.ico", 0),
+    ]
+    assert preview_store.index_path.read_bytes() == index_before
+    assert (preview_store.icons_dir / "old.ico").exists()
+    assert (preview_store.icons_dir / "new.ico").exists()
+    real = preview_store.prune(keep_last=1, dry_run=False)
+    assert real["removed_files"] == 1 and real["freed_bytes"] == len(b"old")
+    assert [(item["filename"], item["size"]) for item in real["removed"]] == [
+        ("old.ico", len(b"old")), ("mid.ico", 0),
+    ]
+    assert not (preview_store.icons_dir / "old.ico").exists()
+    assert [r.artifact_id for r in preview_store.list_artifacts()] == [newest.artifact_id]
+    assert preview_store.get_artifact(oldest.artifact_id) is None
+    assert preview_store.get_artifact(middle.artifact_id) is None
     assert mixed_store.delete_artifact(second.artifact_id).artifact_id == "second"
     assert mixed_store.get_artifact(second.artifact_id) is None
     assert all(ArtifactRecord.from_dict(item) for item in json.loads(mixed_store.index_path.read_text(encoding="utf-8")))
@@ -1149,6 +1178,21 @@ with tempfile.TemporaryDirectory() as tmp:
             for bad in ("abc", "1.5", ""):
                 status, body = _http_json(opener, origin, route, {**animated_payload, "frame": bad})
                 assert status == 400 and b"frame" in body, (route, bad, status, body[:200])
+
+        # 管理接口 /api/upload/pending：畸形 limit 回落默认批量，不得变成 500
+        for bad_limit in ("abc", {"bad": 1}, [1], "1.5", -5):
+            status, body = _http_json(
+                opener, origin, "/api/upload/pending", {"limit": bad_limit}, server.admin_token,
+            )
+            assert status == 200, (bad_limit, status, body[:200])
+            assert json.loads(body)["uploaded"] == 0
+        status, body = _http_json(
+            opener, origin, "/api/upload/pending", {"limit": "1"}, server.admin_token,
+        )
+        assert status == 200, (status, body[:200])
+        assert _http_json(
+            opener, origin, "/api/upload/pending", {"limit": "abc"},
+        )[0] == 401
     finally:
         server.stop()
 

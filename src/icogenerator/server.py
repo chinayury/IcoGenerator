@@ -941,7 +941,11 @@ class IcoGenHandler(BaseHTTPRequestHandler):
         if payload.get("artifact_id"):
             result = self.queue.upload_one(str(payload["artifact_id"]))
         else:
-            result = self.queue.upload_pending(payload.get("limit"))
+            limit = payload.get("limit")
+            if limit is not None:
+                # 畸形 limit 回落默认批量，不让切片里的 TypeError 变成 500
+                limit = _safe_int(limit, self.config.scheduler.batch_size, low=1, high=1000)
+            result = self.queue.upload_pending(limit)
 
         self._send_json(result)
 
